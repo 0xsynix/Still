@@ -125,7 +125,7 @@ impl Settings {
     fn load() -> Self {
         let v: serde_json::Value = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Settings {
-            widget: v["widget"].as_bool().unwrap_or(false),
+            widget: v["widget"].as_bool().unwrap_or(cfg!(windows)),
             dark: v["dark"].as_bool().unwrap_or(true),
             backup: v["backup"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
