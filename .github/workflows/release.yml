@@ -1,5 +1,5 @@
 # Builds Still for Windows, macOS (Apple Silicon + Intel) and Linux.
-# Push a tag like v1.0.1 (matching Cargo.toml's version) to publish a GitHub Release;
+# Push a tag matching Cargo.toml's version to publish a GitHub Release;
 # the in-app updater picks up the asset for its platform from the latest release.
 name: release
 
@@ -54,5 +54,5 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/*
-          body_path: .github/release-notes-v1.0.1.md
+          body_path: .github/release-notes-v1.0.2.md
           overwrite_files: true

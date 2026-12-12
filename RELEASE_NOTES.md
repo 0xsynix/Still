@@ -1,3 +1,8 @@
+## Still 1.0.2
+- Version code: 3.
+- Continues the cross-platform cleanup, storage history, Ollama model management, app removal, and reversible startup controls introduced in Still's Rust app.
+- Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).
+
 ## Still 1.0.1
 - Use integrated Windows and Linux title bars with standard controls; Settings can switch to macOS-style traffic lights. macOS keeps its native title bar.
 - Expand review-only cleanup to developer caches and project build output across Rust, Node, Python, Swift, Maven, .NET, Godot, Dart, Gradle and CMake projects.
