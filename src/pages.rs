@@ -514,11 +514,25 @@ impl App {
             Self::item_row("Cleanup logs".into(), "Every run is logged here for troubleshooting.".into(), vec![], push_button("Open Folder", None, Some(Message::OpenLogs)).padding([4, 12]).into()),
             Self::item_row("Backups".into(), "Where rollback copies are kept.".into(), vec![], push_button("Open Folder", None, Some(Message::OpenBackups)).padding([4, 12]).into()),
         ]);
+        use crate::Updates;
+        let ver = format!("Version {}", crate::update::CURRENT);
+        let (status, action): (String, Element<Message>) = match &self.updates {
+            Updates::Off => (format!("{ver} · Automatic checks off"), push_button("Check for Updates", None, idle.then_some(Message::CheckUpdates)).padding([4, 12]).into()),
+            Updates::Checking => (format!("{ver} · Checking for updates…"), push_button("Checking…", None, None).padding([4, 12]).into()),
+            Updates::UpToDate => (format!("{ver} · Up to date"), push_button("Check for Updates", None, idle.then_some(Message::CheckUpdates)).padding([4, 12]).into()),
+            Updates::Failed(e) => (format!("{ver} · Couldn't check: {e}"), push_button("Try Again", None, idle.then_some(Message::CheckUpdates)).padding([4, 12]).into()),
+            Updates::Available(rel) => (format!("{ver} · Version {} is available", rel.version), push_button(if self.busy == Some(crate::Busy::Updating) { "Installing…" } else { "Install & Restart" }, Some(ACCENT), idle.then_some(Message::InstallUpdate)).padding([4, 12]).into()),
+        };
+        let admin_row = Self::item_row(
+            if self.admin { "Administrator access" } else { "Standard access" }.into(),
+            "System files and essential components are never touched.".into(), vec![],
+            if !self.admin && crate::sys::CAN_ELEVATE { push_button("Open as Administrator…", None, idle.then_some(Message::Elevate)).padding([4, 12]).into() } else { space().into() },
+        );
         let about = group("About", vec![
-            Self::item_row("Still".into(), format!("Version {} · fast, careful system care.", crate::update::CURRENT), vec![], push_button("Check for Updates", None, idle.then_some(Message::CheckUpdates)).padding([4, 12]).into()),
+            Self::item_row("Still".into(), status, vec![], action),
             Self::item_row("Source and releases".into(), "github.com/syrrnight/Still".into(), vec![], push_button("Open", None, Some(Message::OpenRepo)).padding([4, 12]).into()),
         ]);
-        let body = scrollable(column![general, smart, scanning, support, about].spacing(18).padding(Padding::new(0.0).right(10).bottom(12))).height(Length::Fill);
+        let body = scrollable(column![general, group("Access", vec![admin_row]), smart, scanning, support, about].spacing(18).padding(Padding::new(0.0).right(10).bottom(12))).height(Length::Fill);
         self.shell("Settings", space().into(), body.into(), if self.set_msg.is_empty() { "Changes save automatically." } else { self.set_msg.as_str() })
     }
 
