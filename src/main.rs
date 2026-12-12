@@ -52,8 +52,9 @@ const BASE_FONT: Font = if cfg!(windows) { Font::with_name("Segoe UI") }
     else { Font::DEFAULT };
 const SEMIBOLD: Font = Font { weight: font::Weight::Semibold, ..BASE_FONT };
 
-/// Use the platform title bar and window controls on all supported desktop OSes.
-const NATIVE_WINDOW_CONTROLS: bool = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
+/// Windows and Linux use an in-app caption bar; macOS keeps its native title bar.
+const CUSTOM_WINDOW_CHROME: bool = cfg!(any(windows, target_os = "linux"));
+const NATIVE_WINDOW_CONTROLS: bool = !CUSTOM_WINDOW_CHROME;
 
 fn main() -> iced::Result {
     if std::env::args().any(|a| a == "--widget") {
@@ -119,7 +120,7 @@ enum Sheet { Confirm, Report(Report), Leftovers, ConfirmLarge, ConfirmDupes }
 
 /// User preferences, saved next to the logs.
 #[derive(Debug, Clone)]
-struct Settings { widget: bool, dark: bool, backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
+struct Settings { widget: bool, dark: bool, backup: bool, auto_update: bool, ai_explain: bool, mac_controls: bool, exclusions: Vec<String> }
 
 impl Settings {
     fn path() -> std::path::PathBuf { engine::log_root().with_file_name("settings.json") }
@@ -131,12 +132,13 @@ impl Settings {
             backup: v["backup"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
             ai_explain: v["ai_explain"].as_bool().unwrap_or(false),
+            mac_controls: v["mac_controls"].as_bool().unwrap_or(false),
             exclusions: v["exclusions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
         }
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(Self::path().parent().unwrap_or(std::path::Path::new(".")));
-        let _ = std::fs::write(Self::path(), serde_json::json!({"widget": self.widget, "dark": self.dark, "backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
+        let _ = std::fs::write(Self::path(), serde_json::json!({"widget": self.widget, "dark": self.dark, "backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "mac_controls": self.mac_controls, "exclusions": self.exclusions}).to_string());
     }
 }
 
@@ -154,6 +156,8 @@ enum Message {
     Toggle(usize),
     Set(usize, bool),
     SelectRoutine,
+    SmartSelect,
+    SmartSelected(Vec<Item>, bool),
     DeselectAll,
     AskClean,
     PurgeInput(String),
@@ -219,10 +223,12 @@ enum Message {
     ExplainDone(String),
     SetBackup(bool),
     SetAutoUpdate(bool),
+    SetMacControls(bool),
     OpenUninstaller,
     UApps(Vec<uninstall::AppEntry>),
     UPick(usize),
     URun,
+    URunDone(Result<(String, Vec<uninstall::Leftover>), String>),
     UScan,
     ULeft(Vec<uninstall::Leftover>),
     UToggle(usize),
@@ -388,7 +394,9 @@ impl App {
             }
             Message::UApps(apps) => {
                 self.busy = None;
-                self.u_msg = format!("{} apps. Pick one to uninstall, or scan for leftovers of one you already removed.", apps.len());
+                if self.u_msg.starts_with("Loading installed apps") {
+                    self.u_msg = format!("{} apps. Pick one to uninstall, or scan for leftovers of one you already removed.", apps.len());
+                }
                 self.u_apps = apps;
             }
             Message::UBackups(b) => self.u_backups = b,
@@ -403,9 +411,27 @@ impl App {
                 self.u_msg = format!("Running the uninstaller for {}… finish its wizard, then Still scans for leftovers.", app.name);
                 let admin = self.admin;
                 return Task::perform(blocking(move || {
-                    let _ = uninstall::run_uninstaller(&app);
-                    uninstall::find_leftovers(&engine::Ctx::new(admin), &app)
-                }), Message::ULeft);
+                    uninstall::run_uninstaller(&app)?;
+                    let leftovers = uninstall::find_leftovers(&engine::Ctx::new(admin), &app);
+                    Ok((app.name, leftovers))
+                }), Message::URunDone);
+            }
+            Message::URunDone(result) => {
+                self.busy = None;
+                match result {
+                    Ok((name, left)) => {
+                        let count = left.len();
+                        self.u_left = left;
+                        self.u_scanned = true;
+                        self.u_msg = format!("{name} uninstaller completed. {count} leftover item{} found.", if count == 1 { "" } else { "s" });
+                        if count > 0 { self.sheet = Some(Sheet::Leftovers); }
+                        return Task::batch([
+                            Task::perform(blocking(uninstall::list_apps), Message::UApps),
+                            Task::perform(blocking(uninstall::list_backups), Message::UBackups),
+                        ]);
+                    }
+                    Err(e) => self.u_msg = format!("Uninstall didn't complete: {e}"),
+                }
             }
             Message::UScan if self.busy.is_none() && self.u_pick.is_some() => {
                 let app = self.u_apps[self.u_pick.unwrap()].clone();
@@ -415,6 +441,7 @@ impl App {
                 return Task::perform(blocking(move || uninstall::find_leftovers(&engine::Ctx::new(admin), &app)), Message::ULeft);
             }
             Message::SetBackup(on) => { self.settings.backup = on; self.settings.save(); }
+            Message::SetMacControls(on) => { self.settings.mac_controls = on; self.settings.save(); }
             Message::SetAutoUpdate(on) => {
                 self.settings.auto_update = on;
                 self.settings.save();
@@ -490,6 +517,22 @@ impl App {
             }
             Message::SelectRoutine if self.can_select() => {
                 for it in &mut self.items { it.selected = it.target.risk == Risk::Normal; }
+            }
+            Message::SmartSelect if self.can_select() => {
+                self.busy = Some(Busy::Scanning);
+                self.status = "Asking the local Ollama model for a cleanup recommendation…".into();
+                let mut items = self.items.clone();
+                return Task::perform(blocking(move || { let ai = engine::smart_select(&mut items); (items, ai) }), |(items, ai)| Message::SmartSelected(items, ai));
+            }
+            Message::SmartSelected(items, ai) => {
+                self.busy = None;
+                self.items = items;
+                let count = self.selected().count();
+                self.status = if ai {
+                    format!("Local Ollama recommendation marked {count} item{}; review before cleaning.", if count == 1 { "" } else { "s" })
+                } else {
+                    format!("Ollama unavailable; selected the built-in routine ({count} items). Review before cleaning.")
+                };
             }
             Message::DeselectAll if self.can_select() => {
                 for it in &mut self.items { it.selected = false; }
@@ -588,7 +631,13 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let divider = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(pick(0xD9D9DE, 0x38383C).into()), ..Default::default() });
-        let base = container(row![self.sidebar(), divider, self.content()])
+        let content = row![self.sidebar(), divider, self.content()].height(Length::Fill);
+        let root: Element<Message> = if CUSTOM_WINDOW_CHROME {
+            column![self.window_bar(), content].into()
+        } else {
+            content.into()
+        };
+        let base = container(root)
             .width(Length::Fill)
             .height(Length::Fill)
             .style(|_| container::Style { background: Some(window_bg().into()), ..Default::default() });
@@ -614,18 +663,44 @@ impl App {
         layers.into()
     }
 
+    fn window_bar(&self) -> Element<'_, Message> {
+        let mac_style = self.settings.mac_controls;
+        let sidebar_drag: Element<Message> = if mac_style {
+            row![
+                container(traffic_lights()).padding(Padding::new(0.0).left(18).right(12)),
+                mouse_area(space().width(Length::Fill).height(40))
+                    .on_press(Message::Drag),
+            ].width(Length::Fill).height(40).align_y(Alignment::Center).into()
+        } else {
+            mouse_area(space().width(Length::Fill).height(40)).on_press(Message::Drag).into()
+        };
+        let content_drag = mouse_area(space().width(Length::Fill).height(40)).on_press(Message::Drag);
+        let controls = row![
+            caption_button("—", Message::Minimize, false),
+            caption_button("□", Message::ToggleMaximize, false),
+            caption_button("×", Message::Close, true),
+        ].spacing(0);
+        container(row![
+            container(sidebar_drag).width(232).height(40)
+                .style(|_| container::Style { background: Some(pick(0xECECF0, 0x2A2A2D).into()), ..Default::default() }),
+            container(content_drag).width(Length::Fill).height(40)
+                .style(|_| container::Style { background: Some(window_bg().into()), ..Default::default() }),
+            controls,
+        ].align_y(Alignment::Center).spacing(0))
+            .width(Length::Fill).height(40)
+            .into()
+    }
+
     fn sidebar(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
         let nav_mode = |m: Mode, icon: &'static [u8], tint: u32| {
             nav_item(m.title(), icon, rgb(tint), self.page == Page::Cleanup && self.mode == m, idle.then_some(Message::SetMode(m)))
         };
-        let top: Element<Message> = if NATIVE_WINDOW_CONTROLS {
+        let top: Element<Message> = if CUSTOM_WINDOW_CHROME {
+            space().height(0).into()
+        } else if NATIVE_WINDOW_CONTROLS {
             space().height(52).into()
-        } else {
-            mouse_area(container(traffic_lights()).height(52).width(Length::Fill).padding(Padding::new(0.0).left(18)).align_y(Alignment::Center))
-                .on_press(Message::Drag)
-                .into()
-        };
+        } else { space().height(0).into() };
         let mut tools = column![
             section("Cleanup"),
             nav_mode(Mode::Quick, icons::BOLT, 0x007AFF),
@@ -832,6 +907,7 @@ impl App {
         let can = self.can_select() && !self.items.is_empty();
         let mut links = row![].spacing(14);
         if self.mode != Mode::ScanOnly {
+            links = links.push(link("Smart Select", can.then_some(Message::SmartSelect)));
             links = links.push(link("Select Routine", can.then_some(Message::SelectRoutine)));
             links = links.push(link("Deselect All", can.then_some(Message::DeselectAll)));
         }
@@ -1175,6 +1251,21 @@ fn resize_handles<'a>() -> Element<'a, Message> {
         row![grip(D::SouthWest, I::ResizingDiagonallyUp, fixed, fixed), grip(D::South, I::ResizingVertically, Length::Fill, fixed), grip(D::SouthEast, I::ResizingDiagonallyDown, fixed, fixed)],
     ]
     .into()
+}
+
+fn caption_button<'a>(label: &'static str, message: Message, is_close: bool) -> Element<'a, Message> {
+    button(text(label).font(BASE_FONT).size(if is_close { 15 } else { 12 }).color(ink()))
+        .width(46).height(40).padding(0).on_press(message)
+        .style(move |_, status| {
+            let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+            button::Style {
+                background: Some(if is_close && hovered { rgb(0xC42B1C) } else if hovered { overlay(0.10) } else { Color::TRANSPARENT }.into()),
+                text_color: if is_close && hovered { Color::WHITE } else { ink() },
+                border: Border { radius: 0.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        })
+        .into()
 }
 
 fn traffic_lights<'a>() -> Element<'a, Message> {

@@ -100,16 +100,40 @@ pub fn select_none(groups: &mut [Group]) { for g in groups { g.mark = vec![false
 /// "Smart recommendation": the local model picks which copy to keep in each group
 /// (heuristic fallback), and the rest are marked.
 pub fn smart_select(groups: &mut [Group]) -> bool {
+    // One local model request for the batch avoids serial Ollama latency per duplicate set.
+    // Include the heuristic choice even for unusually large groups, while bounding prompt size.
+    let mut items = Vec::new();
+    for (group_index, group) in groups.iter().take(40).enumerate() {
+        if group.files.is_empty() { continue; }
+        let rule = heuristic_keep(&group.files);
+        let mut candidates: Vec<usize> = (0..group.files.len().min(3)).collect();
+        if !candidates.contains(&rule) { candidates.push(rule); }
+        for file_index in candidates {
+            items.push((
+                format!("{group_index}:{file_index}"),
+                format!("duplicate set {group_index}: {}", group.files[file_index].display()),
+            ));
+        }
+    }
+    let picks = crate::ai::pick(
+        "For every duplicate set, choose exactly one copy to keep: prefer a deliberate, permanent location, and avoid Downloads, Temp, and names suggesting a copy. The id format is set:file. Return at most one id per set. The user will review all deletion marks.",
+        &items,
+    );
     let mut used_ai = false;
-    let ai_on = crate::ai::ready();
-    for (n, g) in groups.iter_mut().enumerate() {
-        let paths: Vec<String> = g.files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    for (group_index, g) in groups.iter_mut().enumerate() {
+        if g.files.is_empty() { continue; }
         let rule = heuristic_keep(&g.files);
-        // A 0.5B model is a helper, not an authority: overrule it if it keeps a throwaway copy
-        // while a clearly better-placed one exists.
-        // The model only sees the 40 biggest sets (groups are sorted by reclaimable size); rules handle the rest.
-        let ask = if ai_on && n < 40 { crate::ai::keep_index(&paths) } else { None };
-        let keep = match ask.filter(|&i| i < g.files.len() && penalty(&g.files[i]) <= penalty(&g.files[rule])) {
+        let chosen = picks.as_ref().and_then(|ids| {
+            let mut selected = ids.iter().filter_map(|id| {
+                let (group, file) = id.split_once(':')?;
+                if group.parse::<usize>().ok()? == group_index { file.parse::<usize>().ok() } else { None }
+            });
+            let only = selected.next()?;
+            selected.next().is_none().then_some(only)
+        });
+        // AI is a helper, not an authority: do not accept a pick that is less suitable than
+        // the built-in location heuristic. All groups still get a deterministic fallback.
+        let keep = match chosen.filter(|&i| i < g.files.len() && penalty(&g.files[i]) <= penalty(&g.files[rule])) {
             Some(i) => { used_ai = true; i }
             None => rule,
         };
@@ -129,15 +153,33 @@ pub fn delete(ctx: &Ctx, groups: &[Group], backup: bool) -> Result<String, Strin
             victims.extend(marked);
         }
     }
-    victims.retain(|p| engine::is_safe_path(ctx, p));
     if victims.is_empty() { return Ok("Nothing selected.".into()) }
-    let freed: u64 = victims.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
+    let mut errors = Vec::new();
+    let victims: Vec<&PathBuf> = victims.into_iter().filter(|p| {
+        if engine::is_safe_path(ctx, p) { true } else { errors.push(format!("{} failed the safety check", p.display())); false }
+    }).collect();
+    if victims.is_empty() {
+        let detail = errors.first().map(|e| format!(" First failure: {e}.")).unwrap_or_default();
+        return Ok(format!("No duplicate files were deleted. {} file{} skipped.{detail}", errors.len(), if errors.len() == 1 { "" } else { "s" }));
+    }
     if backup {
         let paths: Vec<String> = victims.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         crate::uninstall::backup_files("Duplicates", &paths)?;
     }
-    let gone = victims.iter().filter(|p| std::fs::remove_file(p).is_ok()).count();
-    Ok(format!("Removed {gone} duplicate file{}, freeing {}.{}", if gone == 1 { "" } else { "s" }, crate::size_text(freed),
+    let outcomes: Vec<Result<u64, String>> = victims.par_iter().map(|p| {
+        if !engine::is_safe_path(ctx, p) { return Err(format!("{} failed the safety check", p.display())); }
+        let bytes = std::fs::metadata(p).map_err(|e| format!("{}: {e}", p.display()))?.len();
+        engine::remove(p).map(|_| bytes).map_err(|e| format!("{}: {e}", p.display()))
+    }).collect();
+    let mut gone = 0u64;
+    let mut freed = 0u64;
+    for result in outcomes {
+        match result { Ok(bytes) => { gone += 1; freed += bytes; }, Err(e) => errors.push(e) }
+    }
+    let skipped = errors.len();
+    let detail = errors.first().map(|e| format!(" First failure: {e}.")).unwrap_or_default();
+    Ok(format!("Removed {gone} duplicate file{}, freeing {}. {} file{} skipped.{detail}{}",
+        if gone == 1 { "" } else { "s" }, crate::size_text(freed), skipped, if skipped == 1 { "" } else { "s" },
         if backup { " A backup was saved; restore it from Backups in the App Uninstaller." } else { "" }))
 }
 

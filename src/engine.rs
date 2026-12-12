@@ -156,17 +156,19 @@ type Visit<'a> = dyn Fn(&Path, Batch) + Sync + 'a;
 /// `visit` gets each directory's eligible files as one batch.
 pub fn walk(ctx: &Ctx, root: &Path, personal: bool, visit: &Visit) {
     if !is_safe_path(ctx, root) { return; }
-    rayon::scope(|s| walk_dir(s, ctx, root, root.to_path_buf(), personal, visit));
+    // Snapshot once per walk instead of locking the exclusions list for every path.
+    let exclusions = EXCLUDE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    rayon::scope(|s| walk_dir(s, ctx, root, root.to_path_buf(), personal, visit, &exclusions));
 }
 
 static EXCLUDE: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new());
 /// User scan exclusions: a full path (and everything under it) or a bare folder/file name.
 pub fn set_exclusions(v: Vec<String>) { *EXCLUDE.write().unwrap() = v; }
-fn excluded(path: &Path) -> bool {
-    EXCLUDE.read().unwrap().iter().any(|rule| if rule.contains(['\\', '/']) { is_within(path, Path::new(rule)) } else { path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(rule)) })
+fn excluded(path: &Path, rules: &[String]) -> bool {
+    rules.iter().any(|rule| if rule.contains(['\\', '/']) { is_within(path, Path::new(rule)) } else { path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(rule)) })
 }
 
-fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf, personal: bool, visit: &'s Visit<'s>) {
+fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf, personal: bool, visit: &'s Visit<'s>, exclusions: &'s [String]) {
     let Ok(entries) = fs::read_dir(&dir) else { return };
     let mut files = Vec::new();
     for entry in entries.flatten() {
@@ -174,9 +176,9 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf
         let Ok(meta) = entry.metadata() else { continue };
         if unsafe_meta(&meta) { continue; }
         let path = entry.path();
-        if same_or_within(&path, &ctx.app_root) || same_or_within(&path, &ctx.log_root) || excluded(&path) { continue; }
+        if same_or_within(&path, &ctx.app_root) || same_or_within(&path, &ctx.log_root) || excluded(&path, exclusions) { continue; }
         if meta.is_dir() {
-            s.spawn(move |s| walk_dir(s, ctx, root, path, personal, visit));
+            s.spawn(move |s| walk_dir(s, ctx, root, path, personal, visit, exclusions));
         } else if (personal || meta.modified().map(|m| m < ctx.cutoff).unwrap_or(false)) && is_within(&path, root) {
             files.push((path, meta.len()));
         }
@@ -185,7 +187,7 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf
 }
 
 /// Deletes one file; clears the read-only flag and retries once if that blocked it.
-fn remove(path: &Path) -> std::io::Result<()> {
+pub fn remove(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
             let mut perm = fs::symlink_metadata(path)?.permissions();
@@ -529,6 +531,27 @@ pub fn scan(ctx: &Ctx, level: u8, scan_only: bool) -> Vec<Item> {
     items
 }
 
+/// Suggest a reviewed cleanup batch with the local model. Only ordinary file targets are sent
+/// to Ollama; higher-risk apps, profiles, system operations, and all non-file actions stay out.
+/// If Ollama is unavailable, the normal built-in routine is selected instead.
+pub fn smart_select(items: &mut [Item]) -> bool {
+    for item in items.iter_mut() { item.selected = false; }
+    let candidates: Vec<(String, String)> = items.iter()
+        .filter(|i| i.target.risk == Risk::Normal && i.target.kind == Kind::Files)
+        .take(40)
+        .map(|i| (i.target.id.clone(), format!("{}; group: {}; {} files; {}", i.target.name, i.target.group, i.count, crate::size_text(i.bytes))))
+        .collect();
+    let Some(ids) = crate::ai::pick(
+        "Choose cleanup targets likely to safely free space, such as temporary files and caches. Choose only clearly disposable items. Never choose personal files, user documents, applications, or system components. This is only a suggestion for the user to review.",
+        &candidates,
+    ) else {
+        for item in items.iter_mut() { item.selected = item.target.risk == Risk::Normal; }
+        return false;
+    };
+    for item in items.iter_mut() { item.selected = ids.iter().any(|id| id == &item.target.id); }
+    true
+}
+
 struct Log(Option<fs::File>);
 impl Log {
     fn line(&mut self, msg: &str) {
@@ -546,9 +569,15 @@ fn delete_files(ctx: &Ctx, root: &Path, personal: bool, line: &(dyn Fn(&str) + S
             line(&format!("SKIP {} : folder changed and is no longer safe", dir.display()));
             return;
         }
-        files.par_iter().for_each(|(f, len)| match remove(f) {
-            Ok(()) => { removed.fetch_add(1, Relaxed); bytes.fetch_add(*len, Relaxed); }
-            Err(e) => { failed.fetch_add(1, Relaxed); line(&format!("SKIP {} : {e}", f.display())); }
+        files.par_iter().for_each(|(f, len)| {
+            match fs::symlink_metadata(f) {
+                Ok(meta) if !unsafe_meta(&meta) && meta.is_file() => match remove(f) {
+                    Ok(()) => { removed.fetch_add(1, Relaxed); bytes.fetch_add(*len, Relaxed); }
+                    Err(e) => { failed.fetch_add(1, Relaxed); line(&format!("SKIP {} : {e}", f.display())); }
+                },
+                Ok(_) => { failed.fetch_add(1, Relaxed); line(&format!("SKIP {} : changed and is no longer a regular file", f.display())); }
+                Err(e) => { failed.fetch_add(1, Relaxed); line(&format!("SKIP {} : {e}", f.display())); }
+            }
         });
     });
     (removed.into_inner(), bytes.into_inner(), failed.into_inner())

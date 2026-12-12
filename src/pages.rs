@@ -504,6 +504,9 @@ impl App {
         if cfg!(windows) {
             general_rows.push(Self::item_row("Taskbar widget".into(), "Show CPU, memory, disk and network speed on the taskbar. Right-click it to hide.".into(), vec![], sw(st.widget, Message::SetWidget)));
         }
+        if crate::CUSTOM_WINDOW_CHROME {
+            general_rows.push(Self::item_row("macOS-style window controls".into(), "Use traffic-light controls in Still's integrated title bar.".into(), vec![], sw(st.mac_controls, Message::SetMacControls)));
+        }
         let general = group("General", general_rows);
         let smart = group("Smart features", vec![
             self.ai_settings_row(),
@@ -545,7 +548,7 @@ impl App {
 
     pub fn ai_settings_row(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
-        let status = if self.ai_ready { "Ready. Smart recommendations use Qwen 2.5 (0.5B) on this PC.".to_string() } else if self.ai_msg.is_empty() { "Not set up. One click installs Ollama and a small (~400 MB) model; until then built-in rules are used.".to_string() } else { self.ai_msg.clone() };
+        let status = if self.ai_ready { "Ready. Qwen 2.5 (0.5B) runs locally; each recommendation uses one batch request.".to_string() } else if self.ai_msg.is_empty() { "Not set up. One click installs Ollama and a small (~400 MB) model; until then built-in rules are used.".to_string() } else { self.ai_msg.clone() };
         row![
             column![text("Smart recommendations (local AI)").size(13).color(ink()), text(status).size(11).color(secondary())].spacing(2).width(Length::Fill),
             if self.ai_ready { Element::from(icon(icons::CHECK, 16.0, rgb(0x34C759))) } else { push_button("Set Up", Some(ACCENT), idle.then_some(Message::AiSetup)).padding([4, 12]).into() },

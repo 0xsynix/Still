@@ -135,14 +135,22 @@ mod win {
     /// app registered itself; the user chose the app and sees its own wizard.
     pub fn run_uninstaller(app: &AppEntry) -> Result<(), String> {
         let mut cmd = app.uninstall.trim().to_string();
-        if cmd.to_lowercase().contains("msiexec") {
-            cmd = cmd.replace("/I{", "/X{").replace("/i{", "/X{");
+        if cmd.to_ascii_lowercase().contains("msiexec") {
+            let lower = cmd.to_ascii_lowercase();
+            if let Some((i, _)) = lower.match_indices("/i").find(|(i, _)| {
+                let before = *i == 0 || lower[..*i].chars().next_back().is_some_and(char::is_whitespace);
+                let after = lower[*i + 2..].chars().next().is_some_and(|c| c == '{' || c.is_whitespace());
+                before && after
+            }) {
+                cmd.replace_range(i + 1..i + 2, "X");
+            }
         }
-        std::process::Command::new("cmd.exe")
-            .raw_arg(format!("/S /C \"{cmd}\""))
+        let status = std::process::Command::new("cmd.exe")
+            .creation_flags(0x0800_0000)
+            .raw_arg(format!("/D /S /C \"{cmd}\""))
             .status()
-            .map_err(|e| format!("Couldn't start the uninstaller ({e})."))
-            .map(|_| ())
+            .map_err(|e| format!("Couldn't start the uninstaller ({e})."))?;
+        if status.success() { Ok(()) } else { Err(format!("Uninstaller exited with code {:?}.", status.code())) }
     }
 
     fn env_path(var: &str) -> Option<PathBuf> { std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute()) }

@@ -86,15 +86,14 @@ pub fn pick(goal: &str, items: &[(String, String)]) -> Option<Vec<String>> {
         "{goal}\nChoose from this list. Answer ONLY with JSON like {{\"ids\": [\"a\", \"b\"]}} using ids from the list.\n{list}"
     );
     let v: serde_json::Value = serde_json::from_str(&generate(&prompt)?).ok()?;
-    let ids: Vec<String> = v["ids"].as_array()?.iter().filter_map(|x| x.as_str()).filter(|id| items.iter().any(|(i, _)| i == id)).map(str::to_string).collect();
-    (!ids.is_empty()).then_some(ids)
-}
-
-/// Returns the position (0-based) of the copy to keep among `paths`, or None.
-pub fn keep_index(paths: &[String]) -> Option<usize> {
-    let items: Vec<(String, String)> = paths.iter().enumerate().map(|(i, p)| (i.to_string(), p.clone())).collect();
-    let ids = pick("These files are identical copies. Pick the ONE copy worth keeping: the one in the most deliberate, permanent location (not Downloads, Temp, or a 'copy' name).", &items)?;
-    ids.first()?.parse().ok()
+    let raw = v["ids"].as_array()?;
+    let mut ids = Vec::with_capacity(raw.len());
+    for value in raw {
+        let id = value.as_str()?;
+        if !items.iter().any(|(known, _)| known == id) { return None; }
+        if !ids.iter().any(|known| known == id) { ids.push(id.to_string()); }
+    }
+    Some(ids)
 }
 
 #[cfg(test)]

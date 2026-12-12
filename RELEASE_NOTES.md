@@ -1,6 +1,8 @@
 ## Still 1.0.1
-- Use native window controls on Windows and Linux. Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).
+- Use integrated Windows and Linux title bars with standard controls; Settings can switch to macOS-style traffic lights. macOS keeps its native title bar.
+- Smart Select uses one local Ollama request for cleanup and duplicate recommendations. Large-file and duplicate deletion run in parallel and show failure reasons; the Windows uninstaller reports failed commands before scanning for leftovers.
 - Build version code: 2.
+- Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).
 
 ## Still 1.0.0
 
@@ -31,10 +33,9 @@ First release of Still: a fast, careful system-care app for Windows, macOS (Appl
 | Platform | File |
 |---|---|
 | Windows | `Still.exe` |
-| macOS, Apple Silicon | `Still-macos-arm64.dmg` |
-| macOS, Intel | `Still-macos-x64.dmg` |
+| macOS, Apple Silicon | `Still-macos-arm64.zip` |
+| macOS, Intel | `Still-macos-x64.zip` |
 | Linux x86_64 | `Still-linux-x64` |
-| Windows and Linux installer | `install.cmd` |
 
 ### Known limits
 - The macOS apps are ad-hoc signed, not notarized: right-click, Open the first time.

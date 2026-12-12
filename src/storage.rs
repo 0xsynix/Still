@@ -60,12 +60,21 @@ pub fn smart_select(files: &mut [LargeFile]) -> bool {
 }
 
 pub fn delete(ctx: &Ctx, files: &[LargeFile]) -> Result<String, String> {
-    let (mut gone, mut freed) = (0, 0u64);
-    for f in files.iter().filter(|f| f.selected) {
-        if !engine::is_safe_path(ctx, &f.path) { continue }
-        if std::fs::remove_file(&f.path).is_ok() { gone += 1; freed += f.bytes }
+    let outcomes: Vec<Result<u64, String>> = files.par_iter().filter(|f| f.selected).map(|f| {
+        if !engine::is_safe_path(ctx, &f.path) { return Err(format!("{} failed the safety check", f.path.display())); }
+        let bytes = std::fs::metadata(&f.path).map_err(|e| format!("{}: {e}", f.path.display()))?.len();
+        engine::remove(&f.path).map(|_| bytes).map_err(|e| format!("{}: {e}", f.path.display()))
+    }).collect();
+    let mut gone = 0u64;
+    let mut freed = 0u64;
+    let mut errors = Vec::new();
+    for result in outcomes {
+        match result { Ok(bytes) => { gone += 1; freed += bytes; }, Err(e) => errors.push(e) }
     }
-    Ok(format!("Deleted {gone} file{}, freeing {}.", if gone == 1 { "" } else { "s" }, crate::size_text(freed)))
+    let skipped = errors.len();
+    let detail = errors.first().map(|e| format!(" First failure: {e}.")).unwrap_or_default();
+    Ok(format!("Deleted {gone} file{}, freeing {}. {} file{} skipped.{detail}",
+        if gone == 1 { "" } else { "s" }, crate::size_text(freed), skipped, if skipped == 1 { "" } else { "s" }))
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +109,22 @@ mod tests {
         assert!(rule_suggested(&f(r"C:\Users\a\Videos\old.iso", 500)));
         assert!(!rule_suggested(&f(r"C:\Users\a\Downloads\thesis.pdf", 900)));
         assert!(!rule_suggested(&f(r"C:\Program Files\App\setup.exe", 900)));
+    }
+    #[test]
+    fn delete_removes_only_selected_files_and_reports_success() {
+        let d = engine::test_tmp("StillStorageDeleteTest");
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("selected.bin"), b"remove me").unwrap();
+        std::fs::write(d.join("kept.bin"), b"keep me").unwrap();
+        let files = [
+            LargeFile { path: d.join("selected.bin"), bytes: 9, days_old: 1, selected: true },
+            LargeFile { path: d.join("kept.bin"), bytes: 7, days_old: 1, selected: false },
+        ];
+        let result = delete(&Ctx::new(false), &files).unwrap();
+        assert!(!d.join("selected.bin").exists());
+        assert!(d.join("kept.bin").exists());
+        assert!(result.contains("Deleted 1 file"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
     #[test]
     fn analyze_sums_folder_sizes() {

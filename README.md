@@ -30,7 +30,7 @@ Native Rust with an [iced](https://iced.rs) interface styled after macOS.
 | Startup Items | Lists startup entries and toggles them (Windows registry, macOS LaunchAgents, Linux autostart) |
 | System Optimization / Maintenance | Reversible privacy and performance tweaks, driver and repair suggestions (Windows) |
 | App Uninstaller | Runs the app's uninstaller, then offers leftover files and registry keys to delete or keep |
-| Operation History / Settings | Logs and backups; launch at login, backups, auto-update, scan exclusions, optional local AI (Ollama + qwen2.5:0.5b) |
+| Operation History / Settings | Logs and backups; launch at login, backups, auto-update, scan exclusions, optional local AI, and integrated Windows/Linux title bars with a macOS-style controls toggle |
 
 ## Safety
 
