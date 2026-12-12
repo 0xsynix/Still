@@ -194,6 +194,7 @@ impl App {
             }
             Message::MDone(r) => { self.busy = None; self.m_msg = r.unwrap_or_else(|e| e); }
             // ---- settings ----
+            Message::SetWidget(on) => match crate::widget::set(on) { Ok(()) => { self.settings.widget = on; self.settings.save(); } Err(e) => self.set_msg = e },
             Message::SetDark(on) => { crate::set_dark(on); self.settings.dark = on; self.settings.save(); }
             Message::SetLogin(on) => match crate::sys::set_launch_at_login(on) { Ok(()) => self.login = on, Err(e) => self.set_msg = e },
             Message::SetExplain(on) => { self.settings.ai_explain = on; self.settings.save(); }
@@ -494,12 +495,16 @@ impl App {
         let st = &self.settings;
         let group = Self::group;
         let sw = Self::sw;
-        let general = group("General", vec![
+        let mut general_rows = vec![
             Self::item_row("Dark mode".into(), "Use the dark appearance. Turn off for light.".into(), vec![], sw(st.dark, Message::SetDark)),
             Self::item_row("Launch at login".into(), "Start Still automatically when you sign in.".into(), vec![], sw(self.login, Message::SetLogin)),
             Self::item_row("Back up before deleting".into(), "Save leftovers and duplicates first so you can roll back from Backups.".into(), vec![], sw(st.backup, Message::SetBackup)),
             Self::item_row("Check for updates automatically".into(), "Look for a new version of Still each time it opens.".into(), vec![], sw(st.auto_update, Message::SetAutoUpdate)),
-        ]);
+        ];
+        if cfg!(windows) {
+            general_rows.push(Self::item_row("Taskbar widget".into(), "Show CPU, memory, disk and network speed on the taskbar. Right-click it to hide.".into(), vec![], sw(st.widget, Message::SetWidget)));
+        }
+        let general = group("General", general_rows);
         let smart = group("Smart features", vec![
             self.ai_settings_row(),
             Self::item_row("AI explanations".into(), "Show an Explain link on items that tells you what they do and the impact of changing them.".into(), vec![], sw(st.ai_explain, Message::SetExplain)),

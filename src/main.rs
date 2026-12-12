@@ -9,6 +9,7 @@ mod maintain;
 mod monitor;
 mod startup;
 mod storage;
+mod widget;
 mod sys;
 mod tweaks;
 mod pages;
@@ -55,6 +56,11 @@ const SEMIBOLD: Font = Font { weight: font::Weight::Semibold, ..BASE_FONT };
 const NATIVE_LIGHTS: bool = cfg!(target_os = "macos");
 
 fn main() -> iced::Result {
+    if std::env::args().any(|a| a == "--widget") {
+        #[cfg(windows)]
+        widget::run();
+        return Ok(());
+    }
     let mut win = window::Settings {
         size: Size::new(1080.0, 720.0),
         min_size: Some(Size::new(860.0, 600.0)),
@@ -112,13 +118,14 @@ enum Sheet { Confirm, Report(Report), Leftovers, ConfirmLarge, ConfirmDupes }
 
 /// User preferences, saved next to the logs.
 #[derive(Debug, Clone)]
-struct Settings { dark: bool, backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
+struct Settings { widget: bool, dark: bool, backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
 
 impl Settings {
     fn path() -> std::path::PathBuf { engine::log_root().with_file_name("settings.json") }
     fn load() -> Self {
         let v: serde_json::Value = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Settings {
+            widget: v["widget"].as_bool().unwrap_or(false),
             dark: v["dark"].as_bool().unwrap_or(true),
             backup: v["backup"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
@@ -128,7 +135,7 @@ impl Settings {
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(Self::path().parent().unwrap_or(std::path::Path::new(".")));
-        let _ = std::fs::write(Self::path(), serde_json::json!({"dark": self.dark, "backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
+        let _ = std::fs::write(Self::path(), serde_json::json!({"widget": self.widget, "dark": self.dark, "backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
     }
 }
 
@@ -199,6 +206,7 @@ enum Message {
     HLoaded(Vec<(String, std::path::PathBuf, u64)>),
     HOpen(std::path::PathBuf),
     SetDark(bool),
+    SetWidget(bool),
     SetLogin(bool),
     SetExplain(bool),
     ExclInput(String),
@@ -304,6 +312,7 @@ impl App {
         let settings = Settings::load();
         engine::set_exclusions(settings.exclusions.clone());
         set_dark(settings.dark);
+        if settings.widget { let _ = widget::set(true); }
         let auto = settings.auto_update;
         let app = App {
             mode: Mode::Quick,
