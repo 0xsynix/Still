@@ -635,18 +635,8 @@ impl App {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let mut access = column![
-            row![icon(icons::SHIELD, 12.0, SECONDARY), text(if self.admin { "Administrator access" } else { "Standard access" }).size(12).font(SEMIBOLD).color(LABEL)]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            text("System files and essential components are never touched.").size(11).color(SECONDARY),
-        ]
-        .spacing(4);
-        if !self.admin && sys::CAN_ELEVATE {
-            access = access.push(container(push_button("Open as Administrator…", None, idle.then_some(Message::Elevate)).padding([4, 10])).padding(Padding::new(0.0).top(5)));
-        }
-
-        let footer = column![card(access.into()).padding([10, 12]), self.update_panel()].spacing(10);
+        // Access and version live in Settings; the sidebar only announces a pending update.
+        let footer: Element<Message> = if matches!(self.updates, Updates::Available(_)) { self.update_panel() } else { space().into() };
 
         container(
             column![
