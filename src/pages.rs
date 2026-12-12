@@ -219,7 +219,7 @@ impl App {
             // ---- local AI ----
             Message::AiSetup if idle => {
                 self.busy = Some(crate::Busy::Updating);
-                self.ai_msg = "Downloading the local model (about 400 MB)…".into();
+                self.ai_msg = "Installing Ollama if needed and downloading the model (about 400 MB). This can take a few minutes…".into();
                 return Ok(work(crate::ai::setup, Message::AiDone));
             }
             Message::AiDone(r) => { self.busy = None; self.ai_ready = r.is_ok(); self.ai_msg = match r { Ok(()) => "Local AI is ready.".into(), Err(e) => e }; }
@@ -524,7 +524,7 @@ impl App {
 
     pub fn ai_settings_row(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
-        let status = if self.ai_ready { "Ready. Smart recommendations use Qwen 2.5 (0.5B) on this PC.".to_string() } else if self.ai_msg.is_empty() { "Not set up. Smart recommendations fall back to built-in rules.".to_string() } else { self.ai_msg.clone() };
+        let status = if self.ai_ready { "Ready. Smart recommendations use Qwen 2.5 (0.5B) on this PC.".to_string() } else if self.ai_msg.is_empty() { "Not set up. One click installs Ollama and a small (~400 MB) model; until then built-in rules are used.".to_string() } else { self.ai_msg.clone() };
         row![
             column![text("Smart recommendations (local AI)").size(13).color(LABEL), text(status).size(11).color(SECONDARY)].spacing(2).width(Length::Fill),
             if self.ai_ready { Element::from(icon(icons::CHECK, 16.0, rgb(0x34C759))) } else { push_button("Set Up", Some(ACCENT), idle.then_some(Message::AiSetup)).padding([4, 12]).into() },

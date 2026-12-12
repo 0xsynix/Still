@@ -21,19 +21,49 @@ pub fn ready() -> bool {
         .is_some_and(|b| b.contains("qwen2.5:0.5b"))
 }
 
-/// Starts Ollama (if installed but idle) and downloads the model. Blocks until done.
+fn ollama_exe() -> Option<std::path::PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("Programs").join("Ollama").join("ollama.exe")).filter(|p| p.exists());
+    local.or_else(|| ["/usr/local/bin/ollama", "/opt/homebrew/bin/ollama", "/usr/bin/ollama", "/Applications/Ollama.app/Contents/Resources/ollama"].iter().map(std::path::PathBuf::from).find(|p| p.exists()))
+        .or_else(|| std::process::Command::new("ollama").arg("--version").output().ok().filter(|o| o.status.success()).map(|_| "ollama".into()))
+}
+
+fn run(cmd: &str, args: &[&str]) -> bool {
+    std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+/// Installs Ollama without prompts: WinGet (or the official installer) on Windows, Homebrew on macOS,
+/// the official script on Linux (needs permission to install system-wide).
+fn install_ollama() -> Result<(), String> {
+    let ok = if cfg!(windows) {
+        run("winget", &["install", "-e", "--id", "Ollama.Ollama", "--silent", "--accept-package-agreements", "--accept-source-agreements"]) || {
+            let exe = std::env::temp_dir().join("OllamaSetup.exe");
+            let got = agent(900).get("https://ollama.com/download/OllamaSetup.exe").call().ok().and_then(|mut r| {
+                let mut f = std::fs::File::create(&exe).ok()?;
+                std::io::copy(&mut r.body_mut().as_reader(), &mut f).ok()
+            }).is_some();
+            got && run(&exe.to_string_lossy(), &["/VERYSILENT", "/NORESTART"])
+        }
+    } else if cfg!(target_os = "macos") {
+        run("brew", &["install", "ollama"])
+    } else {
+        run("sh", &["-c", "curl -fsSL https://ollama.com/install.sh | sh"])
+    };
+    if ok && ollama_exe().is_some() { Ok(()) } else { Err("Couldn't install Ollama automatically. Install it from ollama.com, then press Set Up again.".into()) }
+}
+
+/// Installs Ollama if missing, starts it, and downloads the model. Blocks until done.
 pub fn setup() -> Result<(), String> {
     if ready() { return Ok(()) }
-    let exe = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("Programs").join("Ollama").join("ollama.exe"))
-        .filter(|p| p.exists()).unwrap_or_else(|| "ollama".into());
+    if ollama_exe().is_none() { install_ollama()? }
+    let exe = ollama_exe().unwrap_or_else(|| "ollama".into());
     let alive = agent(2).get(&format!("{HOST}/api/version")).call().is_ok();
     if !alive {
         let _ = std::process::Command::new(&exe).arg("serve").spawn();
-        for _ in 0..20 { std::thread::sleep(Duration::from_millis(500)); if agent(2).get(&format!("{HOST}/api/version")).call().is_ok() { break } }
+        for _ in 0..30 { std::thread::sleep(Duration::from_millis(500)); if agent(2).get(&format!("{HOST}/api/version")).call().is_ok() { break } }
     }
     let body = serde_json::json!({"model": MODEL, "stream": false}).to_string();
     agent(1800).post(&format!("{HOST}/api/pull")).header("Content-Type", "application/json").send(body)
-        .map_err(|e| format!("Couldn't download the model ({e}). Install Ollama from ollama.com first."))?;
+        .map_err(|e| format!("Couldn't download the model ({e})."))?;
     if ready() { Ok(()) } else { Err("The model didn't finish downloading.".into()) }
 }
 
