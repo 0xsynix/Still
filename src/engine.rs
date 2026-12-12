@@ -784,3 +784,10 @@ mod tests {
         assert_eq!(ps_quote("a'b"), "'a''b'");
     }
 }
+
+/// A scratch folder path for tests. macOS keeps temp dirs behind a symlink (which the engine refuses), so resolve it there; on Windows canonicalizing gives a \\?\ path, so don't.
+#[cfg(test)]
+pub fn test_tmp(name: &str) -> PathBuf {
+    let base = std::env::temp_dir();
+    (if cfg!(windows) { base } else { base.canonicalize().unwrap() }).join(name)
+}

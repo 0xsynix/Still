@@ -146,7 +146,7 @@ mod tests {
     use super::*;
     #[test]
     fn finds_exact_copies_and_keeps_one() {
-        let d = std::env::temp_dir().join("StillDupeTest");
+        let d = engine::test_tmp("StillDupeTest");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let data = vec![7u8; 10_000];

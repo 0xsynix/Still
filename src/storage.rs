@@ -103,7 +103,7 @@ mod tests {
     }
     #[test]
     fn analyze_sums_folder_sizes() {
-        let d = std::env::temp_dir().join("StillAnalyzeTest");
+        let d = engine::test_tmp("StillAnalyzeTest");
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(d.join("a")).unwrap();
         std::fs::write(d.join("a").join("x"), vec![0u8; 5000]).unwrap();
