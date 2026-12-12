@@ -1,6 +1,9 @@
 ## Still 1.0.1
 - Use integrated Windows and Linux title bars with standard controls; Settings can switch to macOS-style traffic lights. macOS keeps its native title bar.
-- Smart Select uses one local Ollama request for cleanup and duplicate recommendations. Large-file and duplicate deletion run in parallel and show failure reasons; the Windows uninstaller reports failed commands before scanning for leftovers.
+- Expand review-only cleanup to developer caches and project build output across Rust, Node, Python, Swift, Maven, .NET, Godot, Dart, Gradle and CMake projects.
+- Manage local Ollama model storage from Settings and compare saved disk-space scans for the same folder.
+- Add app removal and reversible startup controls on macOS and Linux, with leftover review and backup restore. Windows app removal keeps the interactive WinGet flow and logs its error output.
+- Smart Select uses one local Ollama request for cleanup and duplicate recommendations. Large-file and duplicate deletion run in parallel and show failure reasons; duplicate backup restore now works on macOS and Linux.
 - Build version code: 2.
 - Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).
 

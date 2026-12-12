@@ -130,7 +130,36 @@ impl App {
             Message::KLoaded(d, e) => {
                 self.busy = None; self.k_path = d;
                 self.k_msg = format!("{} in {} items.", size_text(e.iter().map(|x| x.bytes).sum()), e.len());
+                self.k_delta.clear();
+                self.k_snapshot_msg.clear();
                 self.k_entries = e;
+            }
+            Message::KSaveSnapshot if idle && !self.k_entries.is_empty() => {
+                self.busy = Some(crate::Busy::Scanning);
+                self.k_snapshot_msg = "Saving this scan…".into();
+                let path = self.k_path.clone();
+                let entries = self.k_entries.clone();
+                return Ok(work(move || storage::save_snapshot(&path, &entries), Message::KSnapshotSaved));
+            }
+            Message::KSnapshotSaved(result) => {
+                self.busy = None;
+                match result {
+                    Ok(snapshot) => {
+                        if snapshot.previous_at.is_none() {
+                            self.k_snapshot_msg = "Snapshot saved. Scan this folder again and save to compare.".into();
+                        } else if snapshot.deltas.is_empty() {
+                            self.k_snapshot_msg = "Snapshot saved. No size changes since the previous saved scan.".into();
+                        } else {
+                            let grew: Vec<_> = snapshot.deltas.iter().filter(|d| d.current > d.previous).collect();
+                            let shrank: Vec<_> = snapshot.deltas.iter().filter(|d| d.current < d.previous).collect();
+                            let grew_bytes: u64 = grew.iter().map(|d| d.current - d.previous).sum();
+                            let shrank_bytes: u64 = shrank.iter().map(|d| d.previous - d.current).sum();
+                            self.k_snapshot_msg = format!("Compared with the previous saved scan: {} grew (+{}), {} shrank (−{}).", grew.len(), size_text(grew_bytes), shrank.len(), size_text(shrank_bytes));
+                        }
+                        self.k_delta = snapshot.deltas;
+                    }
+                    Err(e) => self.k_snapshot_msg = e,
+                }
             }
             Message::KUp if idle => {
                 let home = storage::home();
@@ -224,8 +253,62 @@ impl App {
                 self.ai_msg = "Installing Ollama if needed and downloading the model (about 400 MB). This can take a few minutes…".into();
                 return Ok(work(crate::ai::setup, Message::AiDone));
             }
-            Message::AiDone(r) => { self.busy = None; self.ai_ready = r.is_ok(); self.ai_msg = match r { Ok(()) => "Local AI is ready.".into(), Err(e) => e }; }
-            Message::AiChecked(b) => self.ai_ready = b,
+            Message::AiDone(r) => {
+                self.busy = None;
+                self.ai_ready = r.is_ok();
+                self.ai_msg = match r { Ok(()) => "Local AI is ready.".into(), Err(e) => e };
+                if self.ai_ready { return Ok(work(crate::ai::list_models, Message::AiModelsLoaded)); }
+            }
+            Message::AiChecked(b) => {
+                self.ai_ready = b;
+                if !b { self.ai_msg = "Ollama isn't running or Still's configured model is missing. Use Set Up to restore it.".into(); }
+            }
+            Message::AiModelsLoad if idle => {
+                self.busy = Some(crate::Busy::Scanning);
+                self.ai_models_msg = "Reading models from the local Ollama server…".into();
+                return Ok(work(crate::ai::list_models, Message::AiModelsLoaded));
+            }
+            Message::AiModelsLoaded(result) => {
+                self.busy = None;
+                match result {
+                    Ok(models) => {
+                        self.ai_models_selected.retain(|name| models.iter().any(|m| &m.name == name));
+                        self.ai_models_msg = if models.is_empty() { "Ollama is running, but no local models were found.".into() }
+                            else { format!("{} local model{} · {} total on disk. Select only models you want removed.", models.len(), if models.len() == 1 { "" } else { "s" }, size_text(models.iter().map(|m| m.bytes).sum())) };
+                        self.ai_models = models;
+                    }
+                    Err(e) => { self.ai_models_msg = e; self.ai_models.clear(); self.ai_models_selected.clear(); }
+                }
+            }
+            Message::AiModelToggle(name, on) => {
+                if on { self.ai_models_selected.insert(name); } else { self.ai_models_selected.remove(&name); }
+            }
+            Message::AiModelsAsk if idle && !self.ai_models_selected.is_empty() => self.sheet = Some(crate::Sheet::ConfirmAiModels),
+            Message::AiModelsDelete if idle && !self.ai_models_selected.is_empty() => {
+                self.sheet = None;
+                self.busy = Some(crate::Busy::Cleaning);
+                self.ai_models_msg = "Removing selected Ollama models…".into();
+                let names: Vec<String> = self.ai_models_selected.iter().cloned().collect();
+                return Ok(work(move || {
+                    let removed = crate::ai::delete_models(&names);
+                    let models = crate::ai::list_models();
+                    (removed, models)
+                }, |(removed, models)| Message::AiModelsDeleted(removed, models)));
+            }
+            Message::AiModelsDeleted(report, models) => {
+                self.busy = None;
+                self.ai_models_selected.clear();
+                self.ai_models_msg = match report {
+                    Ok(report) if report.failed.is_empty() => format!("Removed {} model{}. Ollama manages shared model data.", report.removed.len(), if report.removed.len() == 1 { "" } else { "s" }),
+                    Ok(report) => format!("Removed {} model{}; {} failed. {}", report.removed.len(), if report.removed.len() == 1 { "" } else { "s" }, report.failed.len(), report.failed.first().map(|(_, e)| e.as_str()).unwrap_or("")),
+                    Err(e) => e,
+                };
+                match models {
+                    Ok(models) => self.ai_models = models,
+                    Err(e) => self.ai_models_msg.push_str(&format!(" Couldn't refresh the model list: {e}")),
+                }
+                return Ok(Task::perform(crate::blocking(crate::ai::ready), Message::AiChecked));
+            }
             other => return Err(other),
         }
         Ok(Task::none())
@@ -358,10 +441,30 @@ impl App {
         ].spacing(8).into())
     }
 
+    pub fn confirm_ai_models_sheet(&self) -> Element<'_, Message> {
+        let selected: Vec<&crate::ai::Model> = self.ai_models.iter().filter(|m| self.ai_models_selected.contains(&m.name)).collect();
+        let mut body = column![
+            text(format!("Remove {} local model{}?", selected.len(), if selected.len() == 1 { "" } else { "s" })).size(15).font(SEMIBOLD).color(ink()),
+            text("This removes the selected models from Ollama. Any app that uses one of them will need to download it again. Shared model data may remain if another installed model uses it.").size(13).color(secondary()),
+        ].spacing(8);
+        for model in selected.iter().take(6) {
+            body = body.push(row![text(&model.name).size(12).color(ink()).width(Length::Fill), text(size_text(model.bytes)).size(12).color(secondary())].spacing(10));
+        }
+        if selected.len() > 6 { body = body.push(text(format!("and {} more", selected.len() - 6)).size(12).color(secondary())); }
+        body = body.push(container(row![
+            push_button("Cancel", None, Some(Message::CloseSheet)),
+            push_button("Remove Models", Some(RED), Some(Message::AiModelsDelete)),
+        ].spacing(10)).align_right(Length::Fill).padding(Padding::new(0.0).top(6)));
+        crate::sheet_card(body.into())
+    }
+
     pub fn disk_view(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
         let home = storage::home();
-        let acts = push_button("Up", None, (idle && self.k_path != home).then_some(Message::KUp)).padding([5, 14]);
+        let acts = row![
+            push_button("Up", None, (idle && self.k_path != home).then_some(Message::KUp)).padding([5, 14]),
+            push_button("Save Snapshot", Some(rgb(0x5856D6)), (idle && !self.k_msg.is_empty()).then_some(Message::KSaveSnapshot)).padding([5, 14]),
+        ].spacing(8);
         let max = self.k_entries.first().map(|e| e.bytes).unwrap_or(1).max(1) as f32;
         let rows: Vec<Element<Message>> = self.k_entries.iter().map(|e| {
             let name = if e.is_dir { format!("{}  ›", e.name) } else { e.name.clone() };
@@ -372,9 +475,29 @@ impl App {
                 open,
             ].spacing(12).align_y(Alignment::Center).into()
         }).collect();
-        let body: Element<Message> = if rows.is_empty() { container(text("Nothing here.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let current: Element<Message> = if rows.is_empty() { container(text("Nothing here.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let mut blocks = column![current].spacing(8);
+        if !self.k_delta.is_empty() {
+            let changes: Vec<Element<Message>> = self.k_delta.iter().map(|d| {
+                let (change, color) = if d.current > d.previous { (format!("+{}", size_text(d.current - d.previous)), rgb(0xFF9500)) }
+                    else { (format!("−{}", size_text(d.previous - d.current)), rgb(0x34C759)) };
+                row![
+                    text(&d.name).size(12).color(ink()).width(Length::Fill),
+                    text(format!("{} → {}", size_text(d.previous), size_text(d.current))).size(11).color(secondary()),
+                    text(change).size(12).font(SEMIBOLD).color(color),
+                ].spacing(10).align_y(Alignment::Center).into()
+            }).collect();
+            blocks = blocks.push(card(column![
+                text("Changes since the previous saved scan").size(12).font(SEMIBOLD).color(secondary()),
+                Self::list_card(changes),
+            ].spacing(8).into()));
+        }
+        let body: Element<Message> = blocks.into();
         let title = format!("Disk Space  ·  {}", self.k_path.display());
-        self.shell(title, acts.into(), body, if self.k_msg.is_empty() { "Pick a folder to see what is using the space." } else { self.k_msg.as_str() })
+        let status = if !self.k_snapshot_msg.is_empty() { self.k_snapshot_msg.as_str() }
+            else if !self.k_msg.is_empty() { self.k_msg.as_str() }
+            else { "Pick a folder to see what is using the space." };
+        self.shell(title, acts.into(), body, status)
     }
 
     pub fn startup_view(&self) -> Element<'_, Message> {
@@ -387,7 +510,7 @@ impl App {
             Self::item_row(e.name.clone(), e.command.chars().take(110).collect(), tags, self.with_explain(sw, &e.name, &format!("{} startup item: {}", e.kind, e.command)))
         }).collect();
         let body = if rows.is_empty() { container(text("No startup items found.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
-        let status = if self.s_msg.is_empty() { "Switches only stop an app from starting with Windows. Nothing is uninstalled." } else { self.s_msg.as_str() };
+        let status = if self.s_msg.is_empty() { "Changes affect the next sign-in. Running apps stay open; nothing is uninstalled or deleted." } else { self.s_msg.as_str() };
         self.shell("Startup Items", acts.into(), body, status)
     }
 
@@ -512,6 +635,25 @@ impl App {
             self.ai_settings_row(),
             Self::item_row("AI explanations".into(), "Show an Explain link on items that tells you what they do and the impact of changing them.".into(), vec![], sw(st.ai_explain, Message::SetExplain)),
         ]);
+        let model_actions: Element<Message> = row![
+            push_button("Refresh Models", None, idle.then_some(Message::AiModelsLoad)).padding([4, 12]),
+            push_button("Remove Selected", Some(RED), (idle && !self.ai_models_selected.is_empty()).then_some(Message::AiModelsAsk)).padding([4, 12]),
+        ].spacing(8).into();
+        let mut model_rows: Vec<Element<Message>> = vec![row![
+            text(&self.ai_models_msg).size(11).color(secondary()).width(Length::Fill),
+            model_actions,
+        ].spacing(12).align_y(Alignment::Center).into()];
+        for model in &self.ai_models {
+            let name = model.name.clone();
+            let selected = self.ai_models_selected.contains(&name);
+            let note = if model.name == crate::ai::MODEL { "Still's recommendation model · removing it disables local AI until setup downloads it again" } else { "Local Ollama model" };
+            model_rows.push(row![
+                checkbox(selected).size(16).on_toggle(move |on| Message::AiModelToggle(name.clone(), on)),
+                column![text(&model.name).size(12).color(ink()), text(note).size(10).color(tertiary())].spacing(1).width(Length::Fill),
+                text(size_text(model.bytes)).size(12).color(secondary()),
+            ].spacing(10).align_y(Alignment::Center).into());
+        }
+        let model_storage = group("Local Ollama models", model_rows);
         let mut scan_rows: Vec<Element<Message>> = vec![row![
             text_input("Folder path or name to skip, e.g. D:\\Projects or node_modules", &self.excl_input).on_input(Message::ExclInput).on_submit(Message::ExclAdd).padding([5, 8]).size(13),
             push_button("Add", Some(ACCENT), (!self.excl_input.trim().is_empty()).then_some(Message::ExclAdd)).padding([4, 14]),
@@ -542,7 +684,7 @@ impl App {
             Self::item_row("Still".into(), status, vec![], action),
             Self::item_row("Source and releases".into(), "github.com/syrrnight/Still".into(), vec![], push_button("Open", None, Some(Message::OpenRepo)).padding([4, 12]).into()),
         ]);
-        let body = scrollable(column![general, group("Access", vec![admin_row]), smart, scanning, support, about].spacing(18).padding(Padding::new(0.0).right(10).bottom(12))).height(Length::Fill);
+        let body = scrollable(column![general, group("Access", vec![admin_row]), smart, model_storage, scanning, support, about].spacing(18).padding(Padding::new(0.0).right(10).bottom(12))).height(Length::Fill);
         self.shell("Settings", space().into(), body.into(), if self.set_msg.is_empty() { "Changes save automatically." } else { self.set_msg.as_str() })
     }
 

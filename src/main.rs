@@ -116,7 +116,7 @@ impl Mode {
 enum Busy { Scanning, Cleaning, Updating }
 
 #[derive(Debug, Clone)]
-enum Sheet { Confirm, Report(Report), Leftovers, ConfirmLarge, ConfirmDupes }
+enum Sheet { Confirm, Report(Report), Leftovers, ConfirmUninstall, ConfirmLarge, ConfirmDupes, ConfirmAiModels }
 
 /// User preferences, saved next to the logs.
 #[derive(Debug, Clone)]
@@ -195,6 +195,12 @@ enum Message {
     AiSetup,
     AiDone(Result<(), String>),
     AiChecked(bool),
+    AiModelsLoad,
+    AiModelsLoaded(Result<Vec<ai::Model>, String>),
+    AiModelToggle(String, bool),
+    AiModelsAsk,
+    AiModelsDelete,
+    AiModelsDeleted(Result<ai::ModelDeleteReport, String>, Result<Vec<ai::Model>, String>),
     LScan,
     LFound(Vec<storage::LargeFile>),
     LToggle(usize),
@@ -208,6 +214,8 @@ enum Message {
     KLoaded(std::path::PathBuf, Vec<storage::Entry>),
     KUp,
     KShow(std::path::PathBuf),
+    KSaveSnapshot,
+    KSnapshotSaved(Result<storage::SnapshotResult, String>),
     HLoaded(Vec<(String, std::path::PathBuf, u64)>),
     HOpen(std::path::PathBuf),
     SetDark(bool),
@@ -228,6 +236,7 @@ enum Message {
     UApps(Vec<uninstall::AppEntry>),
     UPick(usize),
     URun,
+    UConfirmRun,
     URunDone(Result<(String, Vec<uninstall::Leftover>), String>),
     UScan,
     ULeft(Vec<uninstall::Leftover>),
@@ -280,6 +289,9 @@ struct App {
     snap: monitor::Snapshot,
     ai_ready: bool,
     ai_msg: String,
+    ai_models: Vec<ai::Model>,
+    ai_models_selected: HashSet<String>,
+    ai_models_msg: String,
     login: bool,
     h_logs: Vec<(String, std::path::PathBuf, u64)>,
     l_files: Vec<storage::LargeFile>,
@@ -288,10 +300,13 @@ struct App {
     k_path: std::path::PathBuf,
     k_entries: Vec<storage::Entry>,
     k_msg: String,
+    k_delta: Vec<storage::SpaceDelta>,
+    k_snapshot_msg: String,
     set_msg: String,
     excl_input: String,
     u_apps: Vec<uninstall::AppEntry>,
     u_pick: Option<usize>,
+    u_name: String,
     u_left: Vec<uninstall::Leftover>,
     u_scanned: bool,
     u_backups: Vec<uninstall::BackupInfo>,
@@ -351,6 +366,9 @@ impl App {
             snap: Default::default(),
             ai_ready: false,
             ai_msg: String::new(),
+            ai_models: vec![],
+            ai_models_selected: HashSet::new(),
+            ai_models_msg: "Refresh to see models stored by Ollama on this computer.".into(),
             login: sys::launch_at_login(),
             h_logs: vec![],
             l_files: vec![],
@@ -359,10 +377,13 @@ impl App {
             k_path: storage::home(),
             k_entries: vec![],
             k_msg: String::new(),
+            k_delta: vec![],
+            k_snapshot_msg: String::new(),
             set_msg: String::new(),
             excl_input: String::new(),
             u_apps: vec![],
             u_pick: None,
+            u_name: String::new(),
             u_left: vec![],
             u_scanned: false,
             u_backups: vec![],
@@ -386,6 +407,9 @@ impl App {
             Message::OpenUninstaller if self.busy.is_none() => {
                 self.page = Page::Uninstaller;
                 self.u_msg = "Loading installed apps…".into();
+                self.u_pick = None;
+                self.u_name.clear();
+                self.u_left.clear();
                 self.busy = Some(Busy::Scanning);
                 return Task::batch([
                     Task::perform(blocking(uninstall::list_apps), Message::UApps),
@@ -395,20 +419,25 @@ impl App {
             Message::UApps(apps) => {
                 self.busy = None;
                 if self.u_msg.starts_with("Loading installed apps") {
-                    self.u_msg = format!("{} apps. Pick one to uninstall, or scan for leftovers of one you already removed.", apps.len());
+                    self.u_msg = format!("{} apps found. Pick one to uninstall and review its leftovers.", apps.len());
                 }
                 self.u_apps = apps;
             }
             Message::UBackups(b) => self.u_backups = b,
             Message::UPick(i) if self.busy.is_none() => {
                 self.u_pick = Some(i);
+                self.u_name = self.u_apps.get(i).map(|a| a.name.clone()).unwrap_or_default();
                 self.u_left.clear();
                 self.u_scanned = false;
             }
             Message::URun if self.busy.is_none() && self.u_pick.is_some() => {
+                self.sheet = Some(Sheet::ConfirmUninstall);
+            }
+            Message::UConfirmRun if self.busy.is_none() && self.u_pick.is_some() => {
+                self.sheet = None;
                 let app = self.u_apps[self.u_pick.unwrap()].clone();
                 self.busy = Some(Busy::Cleaning);
-                self.u_msg = format!("Running the uninstaller for {}… finish its wizard, then Still scans for leftovers.", app.name);
+                self.u_msg = format!("Removing {}…", app.name);
                 let admin = self.admin;
                 return Task::perform(blocking(move || {
                     uninstall::run_uninstaller(&app)?;
@@ -421,6 +450,8 @@ impl App {
                 match result {
                     Ok((name, left)) => {
                         let count = left.len();
+                        self.u_name = name.clone();
+                        self.u_pick = None;
                         self.u_left = left;
                         self.u_scanned = true;
                         self.u_msg = format!("{name} uninstaller completed. {count} leftover item{} found.", if count == 1 { "" } else { "s" });
@@ -462,7 +493,7 @@ impl App {
             Message::UDelete if self.busy.is_none() => {
                 let items: Vec<_> = self.u_left.iter().filter(|l| l.selected).cloned().collect();
                 if items.is_empty() { return Task::none(); }
-                let name = self.u_pick.map(|i| self.u_apps[i].name.clone()).unwrap_or_default();
+                let name = self.u_name.clone();
                 self.busy = Some(Busy::Cleaning);
                 self.sheet = None;
                 let backup = self.settings.backup;
@@ -647,8 +678,10 @@ impl App {
                 Sheet::Confirm => self.confirm_sheet(),
                 Sheet::Report(r) => report_sheet(r),
                 Sheet::Leftovers => self.leftovers_sheet(),
+                Sheet::ConfirmUninstall => self.confirm_uninstall_sheet(),
                 Sheet::ConfirmLarge => self.confirm_large_sheet(),
                 Sheet::ConfirmDupes => self.confirm_dupes_sheet(),
+                Sheet::ConfirmAiModels => self.confirm_ai_models_sheet(),
             };
             // Dim to focus: a modal sheet over a scrim, as on macOS.
             let overlay = container(center(card))
@@ -714,15 +747,16 @@ impl App {
             section("System"),
             nav_item("Monitor", icons::CLOCK, rgb(0x34C759), self.page == Page::Monitor, idle.then_some(Message::Go(Page::Monitor))),
             nav_item("Startup Items", icons::BOLT, rgb(0xFF9500), self.page == Page::Startup, idle.then_some(Message::Go(Page::Startup))),
-            nav_item("System Optimization", icons::UPDATE, rgb(0x007AFF), self.page == Page::Optimize, idle.then_some(Message::Go(Page::Optimize))),
-            nav_item("System Maintenance", icons::SHIELD, rgb(0x5856D6), self.page == Page::Maintain, idle.then_some(Message::Go(Page::Maintain))),
             section("Tools"),
             nav_item("Storage Settings", icons::DRIVE, rgb(0x34C759), false, Some(Message::OpenStorage)),
         ]
         .spacing(2);
         if cfg!(windows) {
-            tools = tools.push(nav_item("App Uninstaller", icons::GRID, rgb(0xFF9500), self.page == Page::Uninstaller, idle.then_some(Message::OpenUninstaller)));
+            tools = tools.push(section("Windows"));
+            tools = tools.push(nav_item("System Optimization", icons::UPDATE, rgb(0x007AFF), self.page == Page::Optimize, idle.then_some(Message::Go(Page::Optimize))));
+            tools = tools.push(nav_item("System Maintenance", icons::SHIELD, rgb(0x5856D6), self.page == Page::Maintain, idle.then_some(Message::Go(Page::Maintain))));
         }
+        tools = tools.push(nav_item("App Uninstaller", icons::GRID, rgb(0xFF9500), self.page == Page::Uninstaller, idle.then_some(Message::OpenUninstaller)));
         tools = tools.push(nav_item("Cleanup Logs", icons::DOC, rgb(0x636366), false, Some(Message::OpenLogs)));
 
         let brand = row![
@@ -822,7 +856,7 @@ impl App {
         }
         let picked = self.u_pick.is_some();
         let left_col = column![
-            text("Installed apps").size(13).font(SEMIBOLD).color(ink()),
+            text(if cfg!(target_os = "macos") { "Applications" } else { "Installed apps" }).size(13).font(SEMIBOLD).color(ink()),
             container(pane(apps.into())).height(Length::Fill),
             row![
                 push_button("Uninstall & Scan", Some(ACCENT), (idle && picked).then_some(Message::URun)).padding([6, 14]),
@@ -1001,7 +1035,7 @@ impl App {
 
     /// The step after an uninstall: a sheet listing what was left behind. Delete or keep.
     fn leftovers_sheet(&self) -> Element<'_, Message> {
-        let name = self.u_pick.and_then(|i| self.u_apps.get(i)).map(|a| a.name.as_str()).unwrap_or("the app");
+        let name = if self.u_name.is_empty() { "the app" } else { self.u_name.as_str() };
         let mut list = column![].spacing(2);
         for (i, l) in self.u_left.iter().enumerate() {
             let size = if l.kind == uninstall::Kind::Dir { size_text(l.bytes) } else { "Registry".into() };
@@ -1033,6 +1067,34 @@ impl App {
             body = body.push(container(push_button("Done", Some(ACCENT), Some(Message::CloseSheet))).align_right(Length::Fill));
         }
         sheet_card(body.into())
+    }
+
+    fn confirm_uninstall_sheet(&self) -> Element<'_, Message> {
+        let picked = self.u_pick.and_then(|i| self.u_apps.get(i));
+        let Some(app) = picked else {
+            return sheet_card(column![
+                text("No application selected").size(15).font(SEMIBOLD).color(ink()),
+                push_button("Close", Some(ACCENT), Some(Message::CloseSheet)),
+            ].spacing(8).into());
+        };
+        let source = match app.key.split_once(':').map(|(kind, _)| kind).unwrap_or("") {
+            "mac" => "macOS application bundle",
+            "flatpak" => "Flatpak package",
+            "snap" => "Snap package",
+            "apt" => "APT package",
+            "pacman" => "Pacman package",
+            "dnf" => "DNF package",
+            _ => "registered app uninstaller",
+        };
+        sheet_card(column![
+            text(format!("Uninstall {}?", app.name)).size(15).font(SEMIBOLD).color(ink()),
+            text(format!("Still will use the {source}. Package removal may ask for administrator access. Review any package-manager prompt before accepting.")).size(13).color(secondary()),
+            text("After the app is removed, Still scans its likely leftover folders. You choose what to keep or delete in a separate review step.").size(13).color(secondary()),
+            container(row![
+                push_button("Cancel", None, Some(Message::CloseSheet)),
+                push_button("Uninstall", Some(RED), Some(Message::UConfirmRun)),
+            ].spacing(10)).align_right(Length::Fill),
+        ].spacing(9).into())
     }
 
     fn confirm_sheet(&self) -> Element<'_, Message> {

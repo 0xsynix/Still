@@ -1,3 +1,5 @@
-Still 1.0.1 (build 2) adds integrated Windows and Linux title bars with standard controls and an optional macOS-style control setting. macOS keeps its native title bar. Smart Select now batches local Ollama recommendations; file deletion runs in parallel and reports failures. The Windows uninstaller checks the uninstaller's exit status before scanning for leftovers.
+Still 1.0.1 (build 2) extends review-first cleanup with cross-platform developer caches and project build artifacts, adds saved disk-space comparisons and Ollama model storage management, and exposes app uninstall and reversible startup controls on macOS and Linux. Windows app removal now uses WinGet's interactive mode consistently and records its error output. Backup restore now supports duplicate files on macOS and Linux.
+
+Still implements these features directly in its native Rust code.
 
 Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).

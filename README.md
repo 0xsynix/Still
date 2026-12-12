@@ -15,7 +15,7 @@ Native Rust with an [iced](https://iced.rs) interface styled after macOS.
 | Mode | What it finds |
 |---|---|
 | Quick Clean | Temporary files, browser caches, graphics shader caches, app caches |
-| Deep Clean | Adds developer/asset caches, crash reports, and (Windows, admin) DISM component cleanup |
+| Deep Clean | Adds developer/asset caches, Rust/Node/Python build outputs found in common project folders (review-only), crash reports, and (Windows, admin) DISM component cleanup |
 | Full Purge | Adds personal folders, and on Windows: app uninstalls via WinGet, optional Store apps, old user profiles. All unchecked by default; typing `PURGE` is required |
 | Privacy Cleanup | Recent-file lists and browser site data (cookies, local storage). Close browsers first |
 | Scan Only | Everything, with deletion disabled |
@@ -25,16 +25,19 @@ Native Rust with an [iced](https://iced.rs) interface styled after macOS.
 | Page | What it does |
 |---|---|
 | Duplicate Finder | Finds identical files (blake3). Manual, Select All, or Smart Recommendation (local AI); always keeps one copy; confirms before deleting |
-| Large Files / Disk Space | Biggest files over 100 MB with Smart Recommendation, and a folder-by-folder size browser |
+| Large Files / Disk Space | Biggest files over 100 MB with Smart Recommendation, a folder-by-folder size browser, and saved scan comparisons |
 | Monitor | Live CPU, per-core, memory, disk and GPU usage and temperatures |
 | Startup Items | Lists startup entries and toggles them (Windows registry, macOS LaunchAgents, Linux autostart) |
 | System Optimization / Maintenance | Reversible privacy and performance tweaks, driver and repair suggestions (Windows) |
-| App Uninstaller | Runs the app's uninstaller, then offers leftover files and registry keys to delete or keep |
-| Operation History / Settings | Logs and backups; launch at login, backups, auto-update, scan exclusions, optional local AI, and integrated Windows/Linux title bars with a macOS-style controls toggle |
+| App Uninstaller | Windows installed apps, macOS app bundles, and Linux Flatpak/Snap plus manually installed APT/DNF/Pacman packages; confirm removal, then review likely leftovers |
+| Operation History / Settings | Logs and backups; launch at login, backups, auto-update, scan exclusions, local Ollama model storage management, and integrated Windows/Linux title bars with a macOS-style controls toggle |
+
+See [cross-platform feature map](FEATURE_PARITY.md) for supported platforms and remaining limits.
 
 ## Safety
 
-- Only files are deleted, permanently (no Recycle Bin / Trash). Empty folders stay.
+- Cleanup scans are read-only. File deletion, app removal, leftover cleanup, and model removal all require explicit confirmation.
+- Cleanup files are deleted permanently (no Recycle Bin / Trash). Empty folders stay.
 - Never follows symlinks, junctions or other reparse points, and skips cloud-only (OneDrive) files.
 - Skips files modified in the last 10 minutes (except in personal folders).
 - Never touches drive roots, network paths, its own folder or its log folder.

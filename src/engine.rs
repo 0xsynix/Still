@@ -133,6 +133,7 @@ fn unsafe_meta(m: &fs::Metadata) -> bool {
 /// folder, and no symlink/reparse component anywhere from the path up to the root.
 pub fn is_safe_path(ctx: &Ctx, p: &Path) -> bool {
     let Ok(p) = std::path::absolute(p) else { return false };
+    if p.components().any(|c| matches!(c, Component::ParentDir)) { return false; }
     if cfg!(windows) && p.to_string_lossy().starts_with("\\\\") { return false; }
     if !p.components().any(|c| matches!(c, Component::Normal(_))) { return false; }
     if same_or_within(&p, &ctx.app_root) || same_or_within(&p, &ctx.log_root) { return false; }
@@ -186,7 +187,8 @@ fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf
     if !files.is_empty() { visit(&dir, files); }
 }
 
-/// Deletes one file; clears the read-only flag and retries once if that blocked it.
+/// Deletes one file. On Windows, clear the read-only attribute and retry if needed.
+#[cfg(windows)]
 pub fn remove(path: &Path) -> std::io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -200,6 +202,11 @@ pub fn remove(path: &Path) -> std::io::Result<()> {
         r => r,
     }
 }
+
+/// On Unix, unlink permission comes from the containing directory; changing a file's mode
+/// cannot fix a denied unlink and would otherwise mutate a file that remains in place.
+#[cfg(not(windows))]
+pub fn remove(path: &Path) -> std::io::Result<()> { fs::remove_file(path) }
 
 /// Names that look like system, driver or runtime software are never offered for uninstall.
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -285,12 +292,116 @@ impl Adder<'_> {
 fn file_targets(ctx: &Ctx, level: u8) -> Vec<Target> {
     let mut a = Adder { ctx, out: Vec::new() };
     platform_targets(&mut a);
+    developer_cache_targets(&mut a);
+    if level >= 2 { a.out.extend(project_targets(ctx)); }
     privacy_targets(&mut a);
     for p in personal_folders() {
         a.add(format!("personal-{p}"), p, home().join(p), "Personal files (permanent)", 3, Risk::High);
     }
     if level >= PRIVACY { a.out.retain(|t| t.group == "Privacy"); } else { a.out.retain(|t| t.level <= level && t.group != "Privacy"); }
     a.out
+}
+
+/// Known regenerable tool caches. These are deliberately review-only: removing them can make
+/// the next build or package install download data again, and some teams work offline.
+fn developer_cache_targets(a: &mut Adder<'_>) {
+    let h = home();
+    let mut caches = vec![
+        ("cargo-registry", "Rust Cargo registry (downloads and sources)", h.join(".cargo/registry")),
+        ("cargo-git", "Rust Cargo Git dependency cache", h.join(".cargo/git/db")),
+        ("gradle", "Gradle dependency and build cache", h.join(".gradle/caches")),
+        ("maven", "Maven downloaded artifacts", h.join(".m2/repository")),
+        ("nuget", "NuGet package cache", h.join(".nuget/packages")),
+    ];
+    #[cfg(windows)]
+    {
+        let local = env_path("LOCALAPPDATA").unwrap_or_default();
+        caches.extend([
+            ("npm", "npm package cache", local.join("npm-cache")),
+            ("yarn", "Yarn package cache", local.join("Yarn/Cache")),
+            ("pnpm", "pnpm package store", local.join("pnpm/store")),
+            ("pip", "Python pip package cache", local.join("pip/Cache")),
+            ("uv", "Python uv package cache", local.join("uv/cache")),
+            ("ccache", "C and C++ compiler cache", h.join(".cache/ccache")),
+        ]);
+    }
+    #[cfg(target_os = "macos")]
+    caches.extend([
+        ("npm", "npm package cache", h.join(".npm/_cacache")),
+        ("yarn", "Yarn package cache", h.join("Library/Caches/Yarn")),
+        ("pnpm", "pnpm package store", h.join("Library/pnpm/store")),
+        ("pip", "Python pip package cache", h.join("Library/Caches/pip")),
+        ("uv", "Python uv package cache", h.join("Library/Caches/uv")),
+        ("ccache", "C and C++ compiler cache", h.join(".cache/ccache")),
+    ]);
+    #[cfg(target_os = "linux")]
+    caches.extend([
+        ("npm", "npm package cache", h.join(".npm/_cacache")),
+        ("yarn", "Yarn package cache", h.join(".cache/yarn")),
+        ("pnpm", "pnpm package store", h.join(".local/share/pnpm/store")),
+        ("pip", "Python pip package cache", h.join(".cache/pip")),
+        ("uv", "Python uv package cache", h.join(".cache/uv")),
+        ("ccache", "C and C++ compiler cache", h.join(".cache/ccache")),
+    ]);
+    for (id, name, path) in caches {
+        a.add(format!("deep-dev-{id}"), name, path, "Developer caches (review)", 2, Risk::Review);
+    }
+    #[cfg(target_os = "macos")]
+    a.add("deep-xcode-derived", "Xcode DerivedData (build indexes and outputs)", h.join("Library/Developer/Xcode/DerivedData"), "Developer caches (review)", 2, Risk::Review);
+}
+
+/// Finds generated dependency/build directories in common project folders. The scan is bounded,
+/// skips links and heavyweight generated trees, and returns review-only targets that are never
+/// preselected by Quick Clean or Smart Select.
+fn project_targets(ctx: &Ctx) -> Vec<Target> {
+    let h = home();
+    let roots = ["Projects", "Developer", "Documents", "Desktop", "source", "src", "workspace", "work", "dev", "repos", "github"];
+    let exclusions = EXCLUDE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().map(|name| h.join(name)).filter(|p| is_safe_path(ctx, p)).map(|p| (p, 0)).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if visited >= 10_000 || out.len() >= 120 { break; }
+        let canonical = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.insert(canonical) { continue; }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if excluded(&path, &exclusions) { continue; }
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if unsafe_meta(&meta) || !meta.is_dir() { continue; }
+            let folder = path.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let artifact = match folder.as_str() {
+                "node_modules" if parent.join("package.json").is_file() => Some(("Node.js dependencies", "node")),
+                "target" if parent.join("Cargo.toml").is_file() => Some(("Rust build output", "rust")),
+                "target" if parent.join("pom.xml").is_file() => Some(("Maven build output", "maven")),
+                ".venv" | "venv" if path.join("pyvenv.cfg").is_file() => Some(("Python virtual environment", "python")),
+                ".next" if parent.join("package.json").is_file() => Some(("Next.js build output", "next")),
+                ".build" if parent.join("Package.swift").is_file() => Some(("Swift Package build output", "swift")),
+                ".godot" if parent.join("project.godot").is_file() => Some(("Godot import and shader cache", "godot")),
+                ".dart_tool" if parent.join("pubspec.yaml").is_file() => Some(("Dart package cache", "dart")),
+                "bin" | "obj" if fs::read_dir(parent).is_ok_and(|items| items.flatten().any(|e| e.path().extension().is_some_and(|x| x == "csproj" || x == "fsproj"))) => Some((".NET build output", "dotnet")),
+                "build" if ["build.gradle", "build.gradle.kts", "CMakeLists.txt", "project.godot", "pubspec.yaml"].iter().any(|marker| parent.join(marker).is_file()) => Some(("Project build output", "build")),
+                _ => None,
+            };
+            if let Some((label, _kind)) = artifact {
+                let project = parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = format!("{label}: {project}");
+                let digest = blake3::hash(path.to_string_lossy().as_bytes()).to_hex().to_string();
+                let mut adder = Adder { ctx, out: Vec::new() };
+                adder.add(format!("project-{digest}"), &name, path, "Project build artifacts (review)", 2, Risk::Review);
+                out.extend(adder.out);
+                continue;
+            }
+            // Do not descend into large generated folders that are not recognized projects.
+            if matches!(folder.as_str(), ".git" | "node_modules" | "target" | ".venv" | "venv" | ".next" | ".build" | ".godot" | ".dart_tool" | "bin" | "obj" | "build" | "dist" | ".cache" | ".gradle" | ".cargo" | ".idea") { continue; }
+            if depth < 6 { stack.push((path, depth + 1)); }
+        }
+    }
+    out
 }
 
 /// Pseudo-level of the Privacy Cleanup mode: it lists only the "Privacy" group.
@@ -612,8 +723,15 @@ pub fn clean(ctx: &Ctx, level: u8, selection: &HashSet<String>) -> Report {
                     Err(e) => Err(e.to_string()),
                 }
             }
-            Kind::App => match command("winget").args(["uninstall", "--name", &t.name, "--exact", "--interactive", "--disable-interactivity"]).output() {
-                Ok(o) => { line(&String::from_utf8_lossy(&o.stdout)); if o.status.success() { Ok(()) } else { Err(format!("WinGet exit {:?}", o.status.code())) } }
+            Kind::App => match command("winget").args(["uninstall", "--name", &t.name, "--exact", "--interactive"]).output() {
+                Ok(o) => {
+                    line(&String::from_utf8_lossy(&o.stdout));
+                    line(&String::from_utf8_lossy(&o.stderr));
+                    if o.status.success() { Ok(()) } else {
+                        let detail = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        Err(if detail.is_empty() { format!("WinGet exit {:?}", o.status.code()) } else { format!("WinGet exit {:?}: {detail}", o.status.code()) })
+                    }
+                }
                 Err(e) => Err(e.to_string()),
             },
             Kind::Store => {

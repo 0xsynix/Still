@@ -1,5 +1,5 @@
 //! App uninstaller in the Revo style: run the app's own uninstaller, then find what it left behind,
-//! back that up, and only then delete it. Windows only (other platforms get empty stubs).
+//! back that up, and only then delete it on the supported desktop platforms.
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 use crate::engine::{self, Ctx};
@@ -74,17 +74,284 @@ pub fn backup_files(label: &str, paths: &[String]) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-pub fn list_apps() -> Vec<AppEntry> { Vec::new() }
+pub use unix::*;
+
 #[cfg(not(windows))]
-pub fn run_uninstaller(_: &AppEntry) -> Result<(), String> { Err("Windows only".into()) }
-#[cfg(not(windows))]
-pub fn find_leftovers(_: &Ctx, _: &AppEntry) -> Vec<Leftover> { Vec::new() }
-#[cfg(not(windows))]
-pub fn delete_with_backup(_: &Ctx, _: &str, _: &[Leftover], _: bool) -> Result<String, String> { Err("Windows only".into()) }
-#[cfg(not(windows))]
-pub fn restore(_: &Path) -> Result<String, String> { Err("Windows only".into()) }
-#[cfg(not(windows))]
-pub fn list_backups() -> Vec<BackupInfo> { Vec::new() }
+mod unix {
+    use super::*;
+    use std::collections::HashSet;
+    use std::fs;
+
+    fn output(program: &str, args: &[&str]) -> Option<String> {
+        let out = engine::command(program).args(args).output().ok()?;
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn valid_id(id: &str) -> bool { !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || ".+-_:@".contains(c)) }
+
+    #[cfg(target_os = "macos")]
+    pub fn list_apps() -> Vec<AppEntry> {
+        let mut apps = Vec::new();
+        let roots = [PathBuf::from("/Applications"), crate::storage::home().join("Applications")];
+        let mut seen = HashSet::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_none_or(|e| e != "app") || !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+                let name = path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if name.is_empty() || engine::is_protected_app(&name) { continue; }
+                let plist = path.join("Contents/Info.plist").to_string_lossy().into_owned();
+                let Some(id) = output("/usr/bin/plutil", &["-extract", "CFBundleIdentifier", "raw", "-o", "-", &plist]) else { continue };
+                let id = id.trim().to_string();
+                if !valid_id(&id) || !seen.insert(id.clone()) { continue; }
+                let version = output("/usr/bin/plutil", &["-extract", "CFBundleShortVersionString", "raw", "-o", "-", &plist]).unwrap_or_default().trim().to_string();
+                apps.push(AppEntry { name, publisher: String::new(), version, uninstall: "macOS application bundle".into(), location: path.to_string_lossy().into_owned(), key: format!("mac:{id}") });
+            }
+        }
+        apps.sort_by_key(|a| a.name.to_lowercase());
+        apps
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn list_apps() -> Vec<AppEntry> {
+        let mut apps = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some(text) = output("flatpak", &["list", "--app", "--columns=application,name,version"]) {
+            for line in text.lines() {
+                let cols: Vec<&str> = line.split('\t').map(str::trim).collect();
+                if cols.len() < 2 || !valid_id(cols[0]) || engine::is_protected_app(&format!("{} {}", cols[1], cols[0])) || !seen.insert(format!("flatpak:{}", cols[0])) { continue; }
+                apps.push(AppEntry { name: cols[1].to_string(), publisher: "Flatpak".into(), version: cols.get(2).copied().unwrap_or_default().into(), uninstall: "Flatpak application".into(), location: String::new(), key: format!("flatpak:{}", cols[0]) });
+            }
+        }
+        if let Some(text) = output("snap", &["list"]) {
+            for line in text.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 2 { continue; }
+                let name = cols[0];
+                if !valid_id(name) || linux_core_package(name) || engine::is_protected_app(name) || !seen.insert(format!("snap:{name}")) { continue; }
+                apps.push(AppEntry { name: name.replace('-', " "), publisher: cols.get(3).copied().unwrap_or("Snap").into(), version: cols[1].into(), uninstall: "Snap package".into(), location: String::new(), key: format!("snap:{name}") });
+            }
+        }
+        let manual: HashSet<String> = output("apt-mark", &["showmanual"]).into_iter().flat_map(|s| s.lines().map(|l| l.split(':').next().unwrap_or(l).trim().to_string()).collect::<Vec<_>>()).collect();
+        if !manual.is_empty() {
+            if let Some(text) = output("dpkg-query", &["-W", "-f=${binary:Package}\\t${Version}\\t${Maintainer}\\n"]) {
+                for line in text.lines() {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() < 3 { continue; }
+                    let package = cols[0].split(':').next().unwrap_or(cols[0]);
+                    if !manual.contains(package) || !valid_id(package) || linux_core_package(package) || engine::is_protected_app(&format!("{package} {}", cols[2])) || !seen.insert(format!("apt:{package}")) { continue; }
+                    apps.push(AppEntry { name: package.replace('-', " "), publisher: cols[2].trim().into(), version: cols[1].into(), uninstall: "APT package".into(), location: String::new(), key: format!("apt:{package}") });
+                }
+            }
+        }
+        if let Some(text) = output("pacman", &["-Qe"]) {
+            for line in text.lines() {
+                let mut cols = line.split_whitespace();
+                let (Some(package), Some(version)) = (cols.next(), cols.next()) else { continue };
+                if !valid_id(package) || linux_core_package(package) || engine::is_protected_app(package) || !seen.insert(format!("pacman:{package}")) { continue; }
+                apps.push(AppEntry { name: package.replace('-', " "), publisher: "Pacman".into(), version: version.into(), uninstall: "Pacman package".into(), location: String::new(), key: format!("pacman:{package}") });
+            }
+        }
+        let dnf_manual: HashSet<String> = output("dnf", &["--cacheonly", "repoquery", "--userinstalled", "--qf", "%{name}"])
+            .into_iter().flat_map(|s| s.lines().map(|line| line.trim().to_string()).collect::<Vec<_>>()).collect();
+        if !dnf_manual.is_empty() {
+            if let Some(text) = output("rpm", &["-qa", "--qf", "%{NAME}\t%{VERSION}\t%{VENDOR}\n"]) {
+                for line in text.lines() {
+                    let cols: Vec<&str> = line.split('\t').collect();
+                    if cols.len() < 3 { continue; }
+                    let package = cols[0];
+                    if !dnf_manual.contains(package) || !valid_id(package) || linux_core_package(package) || engine::is_protected_app(&format!("{package} {}", cols[2])) || !seen.insert(format!("dnf:{package}")) { continue; }
+                    apps.push(AppEntry { name: package.replace('-', " "), publisher: cols[2].trim().into(), version: cols[1].into(), uninstall: "DNF package".into(), location: String::new(), key: format!("dnf:{package}") });
+                }
+            }
+        }
+        apps.sort_by_key(|a| a.name.to_lowercase());
+        apps
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_core_package(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        ["lib", "linux-", "kernel", "glibc", "systemd", "ubuntu-", "fedora-", "gnome-", "gir1.2-", "python3-", "gstreamer", "mesa", "xserver", "pulseaudio", "wireplumber", "bluez", "network-manager", "networkmanager", "accountsservice", "udev", "dbus", "alsa", "firmware", "grub", "initramfs", "apt", "dpkg", "dnf", "rpm", "snapd", "flatpak", "sudo", "polkit", "openssh", "ca-certificates", "coreutils", "bash", "selinux-policy"]
+            .iter().any(|prefix| n.starts_with(prefix)) || ["core", "bare", "gtk-common-themes"].contains(&n.as_str())
+    }
+
+    pub fn run_uninstaller(app: &AppEntry) -> Result<(), String> {
+        let (manager, package) = app.key.split_once(':').ok_or_else(|| "The app entry is invalid.".to_string())?;
+        if !valid_id(package) { return Err("The package identifier failed its safety check.".into()); }
+        #[cfg(target_os = "macos")]
+        if manager == "mac" {
+            let path = PathBuf::from(&app.location);
+            let home_apps = crate::storage::home().join("Applications");
+            if path.extension().is_none_or(|e| e != "app") || !(engine::is_within(&path, Path::new("/Applications")) || engine::is_within(&path, &home_apps)) || !engine::is_safe_path(&Ctx::new(false), &path) {
+                return Err("The application bundle failed its safety check.".into());
+            }
+            return fs::remove_dir_all(&path).map_err(|e| format!("Couldn't remove {}: {e}", path.display()));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (program, args, privileged): (&str, Vec<String>, bool) = match manager {
+                "flatpak" => ("flatpak", vec!["uninstall".into(), "--assumeyes".into(), package.into()], false),
+                "snap" => ("snap", vec!["remove".into(), package.into()], true),
+                "apt" if manual_package(package) => ("apt-get", vec!["remove".into(), "--assume-yes".into(), package.into()], true),
+                "pacman" => ("pacman", vec!["-R".into(), "--noconfirm".into(), package.into()], true),
+                "dnf" => ("dnf", vec!["remove".into(), "--assumeyes".into(), package.into()], true),
+                _ => return Err("This package manager isn't supported.".into()),
+            };
+            let mut cmd = if privileged {
+                let mut command = engine::command("pkexec");
+                command.arg(program);
+                command
+            } else { engine::command(program) };
+            let output = cmd.args(&args).output().map_err(|e| format!("Couldn't start {manager}: {e}"))?;
+            return if output.status.success() { Ok(()) } else {
+                let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                Err(if detail.is_empty() { format!("{manager} exited with code {:?}.", output.status.code()) } else { detail })
+            };
+        }
+        #[allow(unreachable_code)]
+        Err("This app entry doesn't match the current platform.".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn manual_package(package: &str) -> bool {
+        output("apt-mark", &["showmanual"]).is_some_and(|list| list.lines().any(|line| line.split(':').next().unwrap_or(line).trim() == package))
+    }
+
+    pub fn find_leftovers(ctx: &Ctx, app: &AppEntry) -> Vec<Leftover> {
+        let Some((manager, package)) = app.key.split_once(':') else { return Vec::new() };
+        let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+        let h = crate::storage::home();
+        let slug = clean_name(&app.name).to_lowercase().replace([' ', '-'], "");
+        if slug.len() < 4 { return Vec::new(); }
+        #[cfg(target_os = "macos")]
+        if manager == "mac" {
+            let library = h.join("Library");
+            candidates.extend([
+                (library.join("Application Support").join(package), false),
+                (library.join("Caches").join(package), true),
+                (library.join("Containers").join(package), false),
+                (library.join("Saved Application State").join(format!("{package}.savedState")), false),
+            ]);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            candidates.extend([
+                (h.join(".config").join(&slug), false),
+                (h.join(".cache").join(&slug), true),
+                (h.join(".local/share").join(&slug), false),
+                (h.join(".local/state").join(&slug), false),
+            ]);
+            match manager {
+                "flatpak" => candidates.push((h.join(".var/app").join(package), false)),
+                "snap" => candidates.push((h.join("snap").join(package), false)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for (path, cache) in candidates {
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_dir() || meta.file_type().is_symlink() || !engine::is_safe_path(ctx, &path) { continue; }
+            let total = std::sync::atomic::AtomicU64::new(0);
+            engine::walk(ctx, &path, true, &|_, batch| { total.fetch_add(batch.iter().map(|x| x.1).sum(), std::sync::atomic::Ordering::Relaxed); });
+            out.push(Leftover { kind: Kind::Dir, path: path.to_string_lossy().into_owned(), bytes: total.into_inner(), selected: cache });
+        }
+        out
+    }
+
+    fn copy_tree(src: &Path, dst: &Path, total: &mut u64) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            let source = entry.path();
+            let metadata = fs::symlink_metadata(&source).map_err(|e| e.to_string())?;
+            if metadata.file_type().is_symlink() { continue; }
+            let target = dst.join(entry.file_name());
+            if metadata.is_dir() { copy_tree(&source, &target, total)?; }
+            else if metadata.is_file() {
+                *total = total.saturating_add(metadata.len());
+                if *total > MAX_BACKUP { return Err("Backup would exceed 2 GB; nothing was deleted.".into()); }
+                fs::copy(&source, &target).map_err(|e| format!("{}: {e}", source.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn delete_with_backup(ctx: &Ctx, app: &str, items: &[Leftover], backup: bool) -> Result<String, String> {
+        let safe: String = app.chars().map(|c| if c.is_alphanumeric() { c } else { '_' }).take(40).collect();
+        let dir = backups_root().join(format!("{}-{safe}", crate::sys::stamp()));
+        let mut entries = Vec::new();
+        let mut total = 0u64;
+        if backup { fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create the backup folder: {e}"))?; }
+        for (i, item) in items.iter().enumerate() {
+            let path = Path::new(&item.path);
+            if item.kind != Kind::Dir || !engine::is_safe_path(ctx, path) { return Err(format!("Refusing unsafe leftover path {}", item.path)); }
+            if backup {
+                let stored = format!("files{i}");
+                copy_tree(path, &dir.join(&stored), &mut total)?;
+                entries.push(serde_json::json!({"kind":"dir","original":item.path,"stored":stored}));
+            }
+        }
+        if backup {
+            let manifest = serde_json::json!({"app":app,"created":crate::sys::stamp(),"entries":entries});
+            fs::write(dir.join("manifest.json"), manifest.to_string()).map_err(|e| format!("Couldn't write the backup manifest: {e}"))?;
+        }
+        let mut gone = 0;
+        let mut failed = Vec::new();
+        for item in items {
+            let path = Path::new(&item.path);
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() && engine::is_safe_path(ctx, path) => match fs::remove_dir_all(path) {
+                    Ok(()) => gone += 1,
+                    Err(e) => failed.push(format!("{}: {e}", path.display())),
+                },
+                _ => failed.push(format!("{} changed or failed the safety check", path.display())),
+            }
+        }
+        Ok(format!("Removed {gone} leftover item{}{}.{}", if gone == 1 { "" } else { "s" }, if failed.is_empty() { String::new() } else { format!(" ({} failed: {})", failed.len(), failed[0]) }, if backup { " Backup saved for restore." } else { "" }))
+    }
+
+    pub fn list_backups() -> Vec<BackupInfo> {
+        let mut backups: Vec<BackupInfo> = fs::read_dir(backups_root()).into_iter().flatten().flatten().filter_map(|entry| {
+            let manifest: serde_json::Value = serde_json::from_slice(&fs::read(entry.path().join("manifest.json")).ok()?).ok()?;
+            Some(BackupInfo { dir: entry.path(), app: manifest["app"].as_str()?.to_string(), created: manifest["created"].as_str()?.to_string(), entries: manifest["entries"].as_array()?.len() })
+        }).collect();
+        backups.sort_by(|a, b| b.created.cmp(&a.created));
+        backups
+    }
+
+    pub fn restore(dir: &Path) -> Result<String, String> {
+        let ctx = Ctx::new(false);
+        let home = crate::storage::home().canonicalize().map_err(|e| format!("Couldn't resolve the home folder: {e}"))?;
+        let backup_root = backups_root().canonicalize().map_err(|e| format!("Couldn't resolve the backup folder: {e}"))?;
+        let backup_dir = dir.canonicalize().map_err(|e| format!("Couldn't resolve the selected backup: {e}"))?;
+        if !engine::is_within(&backup_dir, &backup_root) || !engine::is_safe_path(&ctx, &backup_dir) { return Err("Backup folder failed its safety check.".into()); }
+        let manifest_path = backup_dir.join("manifest.json");
+        let manifest_meta = fs::symlink_metadata(&manifest_path).map_err(|e| format!("Couldn't read the backup manifest: {e}"))?;
+        if !manifest_meta.is_file() || manifest_meta.file_type().is_symlink() || !engine::is_safe_path(&ctx, &manifest_path) { return Err("Backup manifest failed its safety check.".into()); }
+        let manifest: serde_json::Value = serde_json::from_slice(&fs::read(manifest_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        let mut restored = 0;
+        let mut failed = 0;
+        for entry in manifest["entries"].as_array().into_iter().flatten() {
+            let (Some(original), Some(stored)) = (entry["original"].as_str(), entry["stored"].as_str()) else { failed += 1; continue };
+            let target = Path::new(original);
+            let backup = backup_dir.join(stored);
+            let Some(parent) = target.parent() else { failed += 1; continue };
+            let mut stored_components = Path::new(stored).components();
+            let one_stored_name = matches!(stored_components.next(), Some(std::path::Component::Normal(_))) && stored_components.next().is_none();
+            let Some(real_parent) = parent.canonicalize().ok() else { failed += 1; continue };
+            if !one_stored_name || !target.is_absolute() || target.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !engine::is_within(&real_parent, &home) || !engine::is_safe_path(&ctx, &real_parent) || fs::symlink_metadata(target).is_ok() || !engine::is_safe_path(&ctx, &backup) { failed += 1; continue; }
+            let good = if entry["kind"] == "file" {
+                fs::symlink_metadata(&backup).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) && fs::copy(&backup, target).is_ok()
+            } else if entry["kind"] == "dir" && backup.is_dir() {
+                let mut copied = 0;
+                copy_tree(&backup, target, &mut copied).is_ok()
+            } else { false };
+            if good { restored += 1 } else { failed += 1 }
+        }
+        Ok(format!("Restored {restored} item{}{}.", if restored == 1 { "" } else { "s" }, if failed == 0 { String::new() } else { format!("; {failed} failed") }))
+    }
+}
 
 #[cfg(windows)]
 pub use win::*;

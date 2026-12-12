@@ -80,6 +80,12 @@ pub fn delete(ctx: &Ctx, files: &[LargeFile]) -> Result<String, String> {
 #[derive(Clone, Debug)]
 pub struct Entry { pub name: String, pub path: PathBuf, pub bytes: u64, pub is_dir: bool }
 
+#[derive(Clone, Debug)]
+pub struct SpaceDelta { pub name: String, pub previous: u64, pub current: u64 }
+
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotResult { pub previous_at: Option<u64>, pub deltas: Vec<SpaceDelta> }
+
 /// Sizes of everything directly inside `dir`, biggest first. Links and unsafe locations are skipped.
 pub fn analyze(ctx: &Ctx, dir: &Path) -> Vec<Entry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
@@ -97,6 +103,47 @@ pub fn analyze(ctx: &Ctx, dir: &Path) -> Vec<Entry> {
     }).collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.bytes));
     out
+}
+
+/// Saves a read-only snapshot of one analyzed folder and compares it with the last saved
+/// snapshot of that exact folder. Keeps a bounded history so repeated scans stay lightweight.
+pub fn save_snapshot(dir: &Path, entries: &[Entry]) -> Result<SnapshotResult, String> {
+    let path = engine::log_root().with_file_name("space-history.json");
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create snapshot storage: {e}"))?; }
+    let mut root = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes).map_err(|e| format!("Couldn't read saved space history: {e}"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({"version": 1, "snapshots": []}),
+        Err(e) => return Err(format!("Couldn't open saved space history: {e}")),
+    };
+    let snapshots = root["snapshots"].as_array_mut().ok_or_else(|| "Saved space history has an invalid format.".to_string())?;
+    let dir_text = dir.to_string_lossy().into_owned();
+    let previous = snapshots.iter().rev().find(|s| s["path"].as_str() == Some(&dir_text));
+    let previous_at = previous.and_then(|s| s["saved_at"].as_u64());
+    let mut before = std::collections::BTreeMap::<String, u64>::new();
+    if let Some(previous) = previous {
+        if let Some(old_entries) = previous["entries"].as_array() {
+            for item in old_entries {
+                if let (Some(name), Some(bytes)) = (item["name"].as_str(), item["bytes"].as_u64()) { before.insert(name.to_string(), bytes); }
+            }
+        }
+    }
+    let after: std::collections::BTreeMap<String, u64> = entries.iter().map(|e| (e.name.clone(), e.bytes)).collect();
+    let names: std::collections::BTreeSet<String> = before.keys().chain(after.keys()).cloned().collect();
+    let deltas = names.into_iter().filter_map(|name| {
+        let old = before.get(&name).copied().unwrap_or(0);
+        let new = after.get(&name).copied().unwrap_or(0);
+        (old != new).then_some(SpaceDelta { name, previous: old, current: new })
+    }).collect();
+    let saved_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    snapshots.push(serde_json::json!({
+        "path": dir_text,
+        "saved_at": saved_at,
+        "entries": entries.iter().map(|e| serde_json::json!({"name": e.name, "bytes": e.bytes, "is_dir": e.is_dir})).collect::<Vec<_>>(),
+    }));
+    if snapshots.len() > 50 { snapshots.drain(..snapshots.len() - 50); }
+    std::fs::write(&path, serde_json::to_vec_pretty(&root).map_err(|e| format!("Couldn't encode space history: {e}"))?)
+        .map_err(|e| format!("Couldn't save space snapshot: {e}"))?;
+    Ok(SnapshotResult { previous_at, deltas })
 }
 
 #[cfg(test)]

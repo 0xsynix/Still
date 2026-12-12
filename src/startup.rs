@@ -1,6 +1,4 @@
-//! Startup items: list what launches at sign-in, recognize it, and toggle it with the same
-//! "StartupApproved" switch Task Manager uses (nothing is deleted, so it is fully reversible).
-#![cfg_attr(not(windows), allow(dead_code))]
+//! Startup items: list sign-in entries and disable/restore them without deleting their data.
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -12,8 +10,12 @@ pub struct Entry {
     /// Recognized as something that usually doesn't need to start with Windows.
     pub optional: bool,
     // Where it lives, needed to toggle it.
+    #[cfg_attr(not(windows), allow(dead_code))]
     hive: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
     approved: &'static str,
+    #[cfg_attr(windows, allow(dead_code))]
+    file_toggle: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 /// (name fragment, kind, optional at startup)
@@ -48,10 +50,93 @@ pub fn recommend_off(list: &[Entry]) -> Vec<String> {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub fn list() -> Vec<Entry> { Vec::new() }
-#[cfg(not(windows))]
-pub fn set_enabled(_: &Entry, _: bool) -> Result<(), String> { Err("Windows only".into()) }
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn set_enabled(_: &Entry, _: bool) -> Result<(), String> { Err("Unsupported platform".into()) }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use unix::*;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    const DISABLED: &str = ".still-disabled";
+
+    fn startup_command(path: &Path) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let contents = std::fs::read_to_string(path).ok()?;
+            let mut in_entry = false;
+            let mut name = None;
+            let mut command = None;
+            for line in contents.lines() {
+                let line = line.trim();
+                if line.starts_with('[') { in_entry = line == "[Desktop Entry]"; continue; }
+                if !in_entry { continue; }
+                if let Some(v) = line.strip_prefix("Name=") { name = Some(v.to_string()); }
+                if let Some(v) = line.strip_prefix("Exec=") { command = Some(v.to_string()); }
+                if line == "Hidden=true" { return None; }
+            }
+            Some(format!("{}{}", name.map(|n| format!("{n} · ")).unwrap_or_default(), command?))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let output = crate::engine::command("/usr/bin/plutil").args(["-convert", "json", "-o", "-", path.to_str()?]).output().ok()?;
+            if !output.status.success() { return None; }
+            let plist: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+            let label = plist["Label"].as_str().unwrap_or_default();
+            let program = plist["Program"].as_str().or_else(|| plist["ProgramArguments"][0].as_str()).unwrap_or_default();
+            if label.is_empty() || program.is_empty() { return None; }
+            Some(format!("{label} · {program}"))
+        }
+    }
+
+    fn entries(root: PathBuf, extension: &str) -> Vec<Entry> {
+        let disabled = root.join(DISABLED);
+        let mut out = Vec::new();
+        for (folder, enabled) in [(&root, true), (&disabled, false)] {
+            let Ok(items) = std::fs::read_dir(folder) else { continue };
+            for item in items.flatten() {
+                if item.path().extension().is_none_or(|e| e != extension) || !item.file_type().is_ok_and(|t| t.is_file()) { continue; }
+                let name = item.file_name().to_string_lossy().into_owned();
+                let Some(command) = startup_command(&item.path()) else { continue };
+                let (kind, optional) = recognize(&name, &command);
+                out.push(Entry {
+                    name: name.clone(), command, enabled, kind, optional,
+                    hive: "FILE", approved: "",
+                    file_toggle: Some((root.join(&name), disabled.join(name))),
+                });
+            }
+        }
+        out
+    }
+
+    pub fn list() -> Vec<Entry> {
+        let root = crate::storage::home().join(if cfg!(target_os = "macos") { "Library/LaunchAgents" } else { ".config/autostart" });
+        let extension = if cfg!(target_os = "macos") { "plist" } else { "desktop" };
+        let mut out = entries(root, extension);
+        out.sort_by_key(|entry| entry.name.to_lowercase());
+        out
+    }
+
+    pub fn set_enabled(entry: &Entry, on: bool) -> Result<(), String> {
+        let Some((active, disabled)) = &entry.file_toggle else { return Err("This startup entry cannot be changed.".into()) };
+        let (from, to) = if on { (disabled, active) } else { (active, disabled) };
+        let ctx = crate::engine::Ctx::new(false);
+        if !crate::engine::is_safe_path(&ctx, from) { return Err("The startup file failed its safety check.".into()); }
+        let metadata = std::fs::symlink_metadata(from).map_err(|e| format!("Couldn't read {}: {e}", from.display()))?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() { return Err("The startup file is no longer a regular file.".into()); }
+        if !on {
+            if let Some(parent) = to.parent() { std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create the disabled-items folder: {e}"))?; }
+        }
+        if !crate::engine::is_safe_path(&ctx, to) { return Err("The destination failed its safety check.".into()); }
+        if std::fs::symlink_metadata(to).is_ok() { return Err("A startup file with that name already exists.".into()); }
+        std::fs::rename(from, to).map_err(|e| format!("Couldn't change {}: {e}", entry.name))
+    }
+}
 
 #[cfg(windows)]
 pub use win::*;
@@ -83,7 +168,7 @@ mod win {
                 for (name, v) in k.enum_values().flatten() {
                     let command = v.to_string().trim_end_matches('\0').to_string();
                     let (kind, optional) = recognize(&name, &command);
-                    out.push(Entry { enabled: is_enabled(label, approved, &name), name, command, kind, optional, hive: label, approved });
+                    out.push(Entry { enabled: is_enabled(label, approved, &name), name, command, kind, optional, hive: label, approved, file_toggle: None });
                 }
             }
         }
@@ -94,7 +179,7 @@ mod win {
                 let fname = e.file_name().to_string_lossy().into_owned();
                 if fname.eq_ignore_ascii_case("desktop.ini") { continue }
                 let (kind, optional) = recognize(&fname, "");
-                out.push(Entry { enabled: is_enabled(label, "StartupFolder", &fname), name: fname, command: e.path().to_string_lossy().into_owned(), kind, optional, hive: label, approved: "StartupFolder" });
+                out.push(Entry { enabled: is_enabled(label, "StartupFolder", &fname), name: fname, command: e.path().to_string_lossy().into_owned(), kind, optional, hive: label, approved: "StartupFolder", file_toggle: None });
             }
         }
         out.sort_by_key(|e| e.name.to_lowercase());

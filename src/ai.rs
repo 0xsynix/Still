@@ -7,6 +7,12 @@ use std::time::Duration;
 pub const MODEL: &str = "qwen2.5:0.5b";
 const HOST: &str = "http://127.0.0.1:11434";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Model { pub name: String, pub bytes: u64 }
+
+#[derive(Clone, Debug, Default)]
+pub struct ModelDeleteReport { pub removed: Vec<String>, pub failed: Vec<(String, String)> }
+
 fn agent(secs: u64) -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).build().into()
 }
@@ -19,6 +25,42 @@ pub fn ready() -> bool {
         .ok()
         .and_then(|mut r| r.body_mut().read_to_string().ok())
         .is_some_and(|b| b.contains("qwen2.5:0.5b"))
+}
+
+/// Lists models already stored by the local Ollama server, largest first.
+pub fn list_models() -> Result<Vec<Model>, String> {
+    let mut response = agent(5).get(&format!("{HOST}/api/tags")).call()
+        .map_err(|e| format!("Couldn't reach local Ollama: {e}"))?;
+    let body = response.body_mut().read_to_string().map_err(|e| format!("Couldn't read Ollama's model list: {e}"))?;
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("Ollama returned an invalid model list: {e}"))?;
+    let rows = value["models"].as_array().ok_or_else(|| "Ollama's model list is missing its models array.".to_string())?;
+    let mut models: Vec<Model> = rows.iter().filter_map(|row| {
+        let name = row["name"].as_str().or_else(|| row["model"].as_str())?;
+        if name.trim().is_empty() { return None; }
+        Some(Model { name: name.to_string(), bytes: row["size"].as_u64().unwrap_or(0) })
+    }).collect();
+    models.sort_by_key(|model| std::cmp::Reverse(model.bytes));
+    Ok(models)
+}
+
+/// Removes only names present in a fresh Ollama listing. The caller must obtain user
+/// confirmation before invoking this destructive operation.
+pub fn delete_models(names: &[String]) -> Result<ModelDeleteReport, String> {
+    if names.is_empty() { return Err("Choose at least one model to remove.".into()); }
+    let available = list_models()?;
+    let mut report = ModelDeleteReport::default();
+    for name in names {
+        if !available.iter().any(|model| model.name == *name) {
+            report.failed.push((name.clone(), "The model is no longer installed.".into()));
+            continue;
+        }
+        let body = serde_json::json!({ "model": name }).to_string();
+        match agent(20).delete(&format!("{HOST}/api/delete")).header("Content-Type", "application/json").force_send_body().send(body) {
+            Ok(_) => report.removed.push(name.clone()),
+            Err(e) => report.failed.push((name.clone(), e.to_string())),
+        }
+    }
+    Ok(report)
 }
 
 fn ollama_exe() -> Option<std::path::PathBuf> {
