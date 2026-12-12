@@ -1,0 +1,1191 @@
+// No console window behind the app on Windows release builds.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai;
+mod dupes;
+mod engine;
+mod icons;
+mod maintain;
+mod monitor;
+mod startup;
+mod storage;
+mod sys;
+mod tweaks;
+mod pages;
+mod uninstall;
+mod update;
+
+use engine::{Item, Report, Risk};
+use iced::widget::{button, center, checkbox, column, container, hover, mouse_area, opaque, progress_bar, row, scrollable, space, stack, svg, text, text_input};
+use iced::{font, window, Alignment, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task, Theme, Vector};
+use std::collections::HashSet;
+
+// --- Look: Apple system colours (light), 13 pt body, hairline separators -------------------
+const LABEL: Color = rgb(0x1D1D1F);
+const SECONDARY: Color = rgb(0x6E6E73);
+const TERTIARY: Color = rgb(0x8E8E93);
+const SEPARATOR: Color = rgb(0xE3E3E8);
+const ACCENT: Color = rgb(0x007AFF);
+const RED: Color = rgb(0xFF3B30);
+const WINDOW_BG: Color = rgb(0xF5F5F7);
+const WHITE: Color = Color::WHITE;
+
+const fn rgb(hex: u32) -> Color {
+    Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+fn alpha(c: Color, a: f32) -> Color {
+    Color { a, ..c }
+}
+
+const BASE_FONT: Font = if cfg!(windows) { Font::with_name("Segoe UI") }
+    else if cfg!(target_os = "macos") { Font::with_name("Helvetica Neue") }
+    else { Font::DEFAULT };
+const SEMIBOLD: Font = Font { weight: font::Weight::Semibold, ..BASE_FONT };
+
+/// macOS draws its own traffic lights over our sidebar; elsewhere we draw them.
+const NATIVE_LIGHTS: bool = cfg!(target_os = "macos");
+
+fn main() -> iced::Result {
+    let mut win = window::Settings {
+        size: Size::new(1080.0, 720.0),
+        min_size: Some(Size::new(860.0, 600.0)),
+        decorations: NATIVE_LIGHTS,
+        exit_on_close_request: false,
+        icon: window::icon::from_file_data(include_bytes!("../assets/Still.png"), None).ok(),
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    {
+        win.platform_specific.undecorated_shadow = true;
+        win.platform_specific.corner_preference = window::settings::platform::CornerPreference::Round;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        win.platform_specific.title_hidden = true;
+        win.platform_specific.titlebar_transparent = true;
+        win.platform_specific.fullsize_content_view = true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        win.platform_specific.application_id = "still".into();
+    }
+    iced::application(App::boot, App::update, App::view)
+        .title("Still")
+        .window(win)
+        .default_font(BASE_FONT)
+        .theme(|_: &App| Theme::Light)
+        .subscription(App::subscription)
+        .run()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode { Quick, Deep, Full, Privacy, ScanOnly }
+
+impl Mode {
+    fn level(self) -> u8 { match self { Mode::Quick => 1, Mode::Deep => 2, Mode::Full | Mode::ScanOnly => 3, Mode::Privacy => engine::PRIVACY } }
+    fn title(self) -> &'static str { match self { Mode::Quick => "Quick Clean", Mode::Deep => "Deep Clean", Mode::Full => "Full Purge", Mode::Privacy => "Privacy Cleanup", Mode::ScanOnly => "Scan Only" } }
+    fn blurb(self) -> &'static str {
+        match self {
+            Mode::Quick => "Remove everyday temporary files, browser caches and graphics caches.",
+            Mode::Deep => "Also find developer and asset caches, diagnostics and system maintenance targets.",
+            Mode::Full => "Review apps, personal files and old profiles. Permanent deletion needs explicit approval.",
+            Mode::Privacy => "Clear browsing traces: recent-file lists and site data such as cookies. Close your browsers first. Some sites will sign you out.",
+            Mode::ScanOnly => "Inspect every cleanup category without allowing any deletion.",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Busy { Scanning, Cleaning, Updating }
+
+#[derive(Debug, Clone)]
+enum Sheet { Confirm, Report(Report), Leftovers, ConfirmLarge, ConfirmDupes }
+
+/// User preferences, saved next to the logs.
+#[derive(Debug, Clone)]
+struct Settings { backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
+
+impl Settings {
+    fn path() -> std::path::PathBuf { engine::log_root().with_file_name("settings.json") }
+    fn load() -> Self {
+        let v: serde_json::Value = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        Settings {
+            backup: v["backup"].as_bool().unwrap_or(true),
+            auto_update: v["auto_update"].as_bool().unwrap_or(true),
+            ai_explain: v["ai_explain"].as_bool().unwrap_or(false),
+            exclusions: v["exclusions"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+        }
+    }
+    fn save(&self) {
+        let _ = std::fs::create_dir_all(Self::path().parent().unwrap_or(std::path::Path::new(".")));
+        let _ = std::fs::write(Self::path(), serde_json::json!({"backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Page { History, Large, Disk, Cleanup, Settings, Uninstaller, Dupes, Startup, Optimize, Maintain, Monitor }
+
+#[derive(Debug, Clone)]
+enum Updates { Off, Checking, UpToDate, Available(update::Release), Failed(String) }
+
+#[derive(Debug, Clone)]
+enum Message {
+    SetMode(Mode),
+    Scan,
+    Scanned(Vec<Item>),
+    Toggle(usize),
+    Set(usize, bool),
+    SelectRoutine,
+    DeselectAll,
+    AskClean,
+    PurgeInput(String),
+    ConfirmClean,
+    Cleaned(Report),
+    CloseSheet,
+    OpenLog,
+    OpenStorage,
+    Go(Page),
+    Tick,
+    DScan,
+    DFound(Vec<dupes::Group>),
+    DMark(usize, usize),
+    DAll,
+    DNone,
+    DSmart,
+    DSmartDone(Vec<dupes::Group>, bool),
+    DAsk,
+    DDelete,
+    DDone(Result<String, String>),
+    SLoaded(Vec<startup::Entry>),
+    SToggle(usize, bool),
+    SSmart,
+    SSmartDone(Vec<String>),
+    OTab(tweaks::Tab),
+    OToggle(&'static str, bool),
+    OSmart,
+    ORestore,
+    ODone(Result<String, String>),
+    MTab(maintain::Tab),
+    MLoaded(maintain::Profile, Vec<maintain::Item>),
+    MSuggested(Vec<String>),
+    MRun(usize),
+    MDone(Result<String, String>),
+    AiSetup,
+    AiDone(Result<(), String>),
+    AiChecked(bool),
+    LScan,
+    LFound(Vec<storage::LargeFile>),
+    LToggle(usize),
+    LSuggest,
+    LSuggested(Vec<storage::LargeFile>, bool),
+    LAsk,
+    LDelete,
+    LDone(Result<String, String>),
+    LShow(usize),
+    KLoad(std::path::PathBuf),
+    KLoaded(std::path::PathBuf, Vec<storage::Entry>),
+    KUp,
+    KShow(std::path::PathBuf),
+    HLoaded(Vec<(String, std::path::PathBuf, u64)>),
+    HOpen(std::path::PathBuf),
+    SetLogin(bool),
+    SetExplain(bool),
+    ExclInput(String),
+    ExclAdd,
+    ExclRemove(usize),
+    OpenBackups,
+    OpenRepo,
+    Explain(String, String),
+    ExplainDone(String),
+    SetBackup(bool),
+    SetAutoUpdate(bool),
+    OpenUninstaller,
+    UApps(Vec<uninstall::AppEntry>),
+    UPick(usize),
+    URun,
+    UScan,
+    ULeft(Vec<uninstall::Leftover>),
+    UToggle(usize),
+    UDelete,
+    UDone(Result<String, String>),
+    UBackups(Vec<uninstall::BackupInfo>),
+    URestore(usize),
+    OpenLogs,
+    Elevate,
+    CheckUpdates,
+    UpdateChecked(Result<Option<update::Release>, String>),
+    InstallUpdate,
+    Installed(Result<(), String>),
+    Drag,
+    Resize(window::Direction),
+    Minimize,
+    ToggleMaximize,
+    Close,
+    CloseRequested(window::Id),
+}
+
+struct App {
+    mode: Mode,
+    items: Vec<Item>,
+    scanned: bool,
+    busy: Option<Busy>,
+    status: String,
+    sheet: Option<Sheet>,
+    purge: String,
+    admin: bool,
+    disk: Option<(u64, u64)>,
+    updates: Updates,
+    settings: Settings,
+    page: Page,
+    d_groups: Vec<dupes::Group>,
+    d_scanned: bool,
+    d_msg: String,
+    s_list: Vec<startup::Entry>,
+    s_msg: String,
+    o_tab: tweaks::Tab,
+    o_msg: String,
+    m_tab: maintain::Tab,
+    m_profile: maintain::Profile,
+    m_items: Vec<maintain::Item>,
+    m_suggested: Vec<String>,
+    m_loading: bool,
+    m_msg: String,
+    mon: Option<monitor::Monitor>,
+    snap: monitor::Snapshot,
+    ai_ready: bool,
+    ai_msg: String,
+    login: bool,
+    h_logs: Vec<(String, std::path::PathBuf, u64)>,
+    l_files: Vec<storage::LargeFile>,
+    l_scanned: bool,
+    l_msg: String,
+    k_path: std::path::PathBuf,
+    k_entries: Vec<storage::Entry>,
+    k_msg: String,
+    set_msg: String,
+    excl_input: String,
+    u_apps: Vec<uninstall::AppEntry>,
+    u_pick: Option<usize>,
+    u_left: Vec<uninstall::Leftover>,
+    u_scanned: bool,
+    u_backups: Vec<uninstall::BackupInfo>,
+    u_msg: String,
+}
+
+/// Runs blocking work on a thread and hands the result back to iced.
+fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl std::future::Future<Output = T> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || { let _ = tx.send(f()); });
+    async move { rx.await.expect("worker thread ended") }
+}
+
+fn size_text(n: u64) -> String {
+    const K: f64 = 1024.0;
+    let f = n as f64;
+    if f >= K * K * K { format!("{:.2} GB", f / (K * K * K)) }
+    else if f >= K * K { format!("{:.1} MB", f / (K * K)) }
+    else if f >= K { format!("{:.1} KB", f / K) }
+    else { format!("{n} B") }
+}
+
+impl App {
+    fn boot() -> (Self, Task<Message>) {
+        let settings = Settings::load();
+        engine::set_exclusions(settings.exclusions.clone());
+        let auto = settings.auto_update;
+        let app = App {
+            mode: Mode::Quick,
+            items: vec![],
+            scanned: false,
+            busy: None,
+            status: "Ready".into(),
+            sheet: None,
+            purge: String::new(),
+            admin: sys::is_admin(),
+            disk: sys::disk_space(),
+            updates: if settings.auto_update { Updates::Checking } else { Updates::Off },
+            settings,
+            page: Page::Cleanup,
+            d_groups: vec![],
+            d_scanned: false,
+            d_msg: String::new(),
+            s_list: vec![],
+            s_msg: String::new(),
+            o_tab: tweaks::Tab::Privacy,
+            o_msg: String::new(),
+            m_tab: maintain::Tab::Suggested,
+            m_profile: Default::default(),
+            m_items: vec![],
+            m_suggested: vec![],
+            m_loading: false,
+            m_msg: String::new(),
+            mon: None,
+            snap: Default::default(),
+            ai_ready: false,
+            ai_msg: String::new(),
+            login: sys::launch_at_login(),
+            h_logs: vec![],
+            l_files: vec![],
+            l_scanned: false,
+            l_msg: String::new(),
+            k_path: storage::home(),
+            k_entries: vec![],
+            k_msg: String::new(),
+            set_msg: String::new(),
+            excl_input: String::new(),
+            u_apps: vec![],
+            u_pick: None,
+            u_left: vec![],
+            u_scanned: false,
+            u_backups: vec![],
+            u_msg: String::new(),
+        };
+        let task = if auto { Task::perform(blocking(update::check), Message::UpdateChecked) } else { Task::none() };
+        (app, Task::batch([task, Task::perform(blocking(ai::ready), Message::AiChecked)]))
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch([window::close_requests().map(Message::CloseRequested), self.tick_subscription()])
+    }
+
+    fn selected(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().filter(|i| i.selected)
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        let message = match self.update_pages(message) { Ok(task) => return task, Err(m) => m };
+        match message {
+            Message::OpenUninstaller if self.busy.is_none() => {
+                self.page = Page::Uninstaller;
+                self.u_msg = "Loading installed apps…".into();
+                self.busy = Some(Busy::Scanning);
+                return Task::batch([
+                    Task::perform(blocking(uninstall::list_apps), Message::UApps),
+                    Task::perform(blocking(uninstall::list_backups), Message::UBackups),
+                ]);
+            }
+            Message::UApps(apps) => {
+                self.busy = None;
+                self.u_msg = format!("{} apps. Pick one to uninstall, or scan for leftovers of one you already removed.", apps.len());
+                self.u_apps = apps;
+            }
+            Message::UBackups(b) => self.u_backups = b,
+            Message::UPick(i) if self.busy.is_none() => {
+                self.u_pick = Some(i);
+                self.u_left.clear();
+                self.u_scanned = false;
+            }
+            Message::URun if self.busy.is_none() && self.u_pick.is_some() => {
+                let app = self.u_apps[self.u_pick.unwrap()].clone();
+                self.busy = Some(Busy::Cleaning);
+                self.u_msg = format!("Running the uninstaller for {}… finish its wizard, then Still scans for leftovers.", app.name);
+                let admin = self.admin;
+                return Task::perform(blocking(move || {
+                    let _ = uninstall::run_uninstaller(&app);
+                    uninstall::find_leftovers(&engine::Ctx::new(admin), &app)
+                }), Message::ULeft);
+            }
+            Message::UScan if self.busy.is_none() && self.u_pick.is_some() => {
+                let app = self.u_apps[self.u_pick.unwrap()].clone();
+                self.busy = Some(Busy::Scanning);
+                self.u_msg = format!("Scanning for leftovers of {}…", app.name);
+                let admin = self.admin;
+                return Task::perform(blocking(move || uninstall::find_leftovers(&engine::Ctx::new(admin), &app)), Message::ULeft);
+            }
+            Message::SetBackup(on) => { self.settings.backup = on; self.settings.save(); }
+            Message::SetAutoUpdate(on) => {
+                self.settings.auto_update = on;
+                self.settings.save();
+                if on && matches!(self.updates, Updates::Off) && self.busy.is_none() {
+                    self.updates = Updates::Checking;
+                    return Task::perform(blocking(update::check), Message::UpdateChecked);
+                }
+            }
+            Message::ULeft(left) => {
+                self.busy = None;
+                self.u_msg = format!("{} leftover item{} found.", left.len(), if left.len() == 1 { "" } else { "s" });
+                self.u_left = left;
+                self.sheet = Some(Sheet::Leftovers);
+            }
+            Message::UToggle(i) => {
+                if let Some(l) = self.u_left.get_mut(i) { l.selected = !l.selected; }
+            }
+            Message::UDelete if self.busy.is_none() => {
+                let items: Vec<_> = self.u_left.iter().filter(|l| l.selected).cloned().collect();
+                if items.is_empty() { return Task::none(); }
+                let name = self.u_pick.map(|i| self.u_apps[i].name.clone()).unwrap_or_default();
+                self.busy = Some(Busy::Cleaning);
+                self.sheet = None;
+                let backup = self.settings.backup;
+                self.u_msg = if backup { "Backing up, then removing leftovers…" } else { "Removing leftovers…" }.into();
+                let admin = self.admin;
+                return Task::perform(blocking(move || uninstall::delete_with_backup(&engine::Ctx::new(admin), &name, &items, backup)), Message::UDone);
+            }
+            Message::UDone(r) => {
+                self.busy = None;
+                self.u_left.clear();
+                self.u_scanned = false;
+                self.u_msg = r.unwrap_or_else(|e| e);
+                return Task::batch([
+                    Task::perform(blocking(uninstall::list_apps), Message::UApps),
+                    Task::perform(blocking(uninstall::list_backups), Message::UBackups),
+                ]);
+            }
+            Message::URestore(i) if self.busy.is_none() => {
+                if let Some(b) = self.u_backups.get(i) {
+                    let dir = b.dir.clone();
+                    self.busy = Some(Busy::Cleaning);
+                    self.u_msg = "Restoring backup…".into();
+                    return Task::perform(blocking(move || uninstall::restore(&dir)), |r| Message::UDone(r));
+                }
+            }
+            Message::SetMode(m) if self.busy.is_none() => {
+                self.page = Page::Cleanup;
+                self.mode = m;
+                self.items.clear();
+                self.scanned = false;
+                self.status = "Ready".into();
+            }
+            Message::Scan if self.busy.is_none() => {
+                self.busy = Some(Busy::Scanning);
+                self.items.clear();
+                self.status = "Scanning… nothing is changed during a scan.".into();
+                let (admin, level, only) = (self.admin, self.mode.level(), self.mode == Mode::ScanOnly);
+                return Task::perform(blocking(move || engine::scan(&engine::Ctx::new(admin), level, only)), Message::Scanned);
+            }
+            Message::Scanned(items) => {
+                self.busy = None;
+                self.scanned = true;
+                self.status = format!("Scan complete: {} items found. Review your selection.", items.len());
+                self.items = items;
+                self.disk = sys::disk_space();
+            }
+            Message::Toggle(i) if self.can_select() => {
+                if let Some(it) = self.items.get_mut(i) { it.selected = !it.selected; }
+            }
+            Message::Set(i, v) if self.can_select() => {
+                if let Some(it) = self.items.get_mut(i) { it.selected = v; }
+            }
+            Message::SelectRoutine if self.can_select() => {
+                for it in &mut self.items { it.selected = it.target.risk == Risk::Normal; }
+            }
+            Message::DeselectAll if self.can_select() => {
+                for it in &mut self.items { it.selected = false; }
+            }
+            Message::AskClean if self.busy.is_none() && self.selected().count() > 0 => {
+                self.purge.clear();
+                self.sheet = Some(Sheet::Confirm);
+            }
+            Message::PurgeInput(s) => self.purge = s,
+            Message::ConfirmClean => {
+                if self.needs_purge_word() && self.purge != "PURGE" { return Task::none(); }
+                self.sheet = None;
+                self.busy = Some(Busy::Cleaning);
+                self.status = "Cleaning selected items. An uninstaller may ask for input.".into();
+                let ids: HashSet<String> = self.selected().map(|i| i.target.id.clone()).collect();
+                let (admin, level) = (self.admin, self.mode.level());
+                return Task::perform(blocking(move || engine::clean(&engine::Ctx::new(admin), level, &ids)), Message::Cleaned);
+            }
+            Message::Cleaned(r) => {
+                self.busy = None;
+                self.items.clear();
+                self.scanned = false;
+                self.status = format!("Finished: {} files removed, {} freed, {} skipped.", r.removed, size_text(r.bytes), r.failed);
+                self.disk = sys::disk_space();
+                self.sheet = Some(Sheet::Report(r));
+            }
+            Message::CloseSheet => self.sheet = None,
+            Message::OpenLog => {
+                if let Some(Sheet::Report(r)) = &self.sheet { sys::open(&r.log); }
+            }
+            Message::OpenStorage => { sys::open(storage_settings()); }
+            Message::OpenLogs => {
+                let dir = engine::log_root();
+                let _ = std::fs::create_dir_all(&dir);
+                sys::open(dir);
+            }
+            Message::Elevate if self.busy.is_none() => {
+                if sys::relaunch_elevated() { return window::latest().and_then(window::close); }
+                self.status = "Administrator access was cancelled.".into();
+            }
+            Message::CheckUpdates if self.busy.is_none() => {
+                self.updates = Updates::Checking;
+                return Task::perform(blocking(update::check), Message::UpdateChecked);
+            }
+            Message::UpdateChecked(r) => {
+                self.updates = match r {
+                    Ok(Some(rel)) => Updates::Available(rel),
+                    Ok(None) => Updates::UpToDate,
+                    Err(e) => Updates::Failed(e),
+                };
+            }
+            Message::InstallUpdate if self.busy.is_none() => {
+                if let Updates::Available(rel) = self.updates.clone() {
+                    self.busy = Some(Busy::Updating);
+                    self.status = format!("Downloading Still {}…", rel.version);
+                    return Task::perform(blocking(move || update::install(&rel)), Message::Installed);
+                }
+            }
+            Message::Installed(Ok(())) => return window::latest().and_then(window::close),
+            Message::Installed(Err(e)) => {
+                self.busy = None;
+                self.status = e;
+            }
+            Message::Drag => return window::latest().and_then(window::drag),
+            Message::Resize(dir) => return window::latest().and_then(move |id| window::drag_resize(id, dir)),
+            Message::Minimize => return window::latest().and_then(|id| window::minimize(id, true)),
+            Message::ToggleMaximize => return window::latest().and_then(window::toggle_maximize),
+            Message::Close => return self.try_close(None),
+            Message::CloseRequested(id) => return self.try_close(Some(id)),
+            _ => {}
+        }
+        Task::none()
+    }
+
+    fn try_close(&mut self, id: Option<window::Id>) -> Task<Message> {
+        if self.busy.is_some() {
+            // Closing mid-uninstall or mid-update could leave things half done.
+            self.status = "Still is busy. Wait for the current operation to finish.".into();
+            return Task::none();
+        }
+        match id {
+            Some(id) => window::close(id),
+            None => window::latest().and_then(window::close),
+        }
+    }
+
+    fn can_select(&self) -> bool {
+        self.busy.is_none() && self.mode != Mode::ScanOnly && self.sheet.is_none()
+    }
+
+    fn needs_purge_word(&self) -> bool {
+        self.selected().any(|i| i.target.risk == Risk::High)
+    }
+
+    // --- View ----------------------------------------------------------------------------
+
+    fn view(&self) -> Element<'_, Message> {
+        let divider = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(rgb(0xD9D9DE).into()), ..Default::default() });
+        let base = container(row![self.sidebar(), divider, self.content()])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(|_| container::Style { background: Some(WINDOW_BG.into()), ..Default::default() });
+        let mut layers = stack![base];
+        if let Some(sheet) = &self.sheet {
+            let card = match sheet {
+                Sheet::Confirm => self.confirm_sheet(),
+                Sheet::Report(r) => report_sheet(r),
+                Sheet::Leftovers => self.leftovers_sheet(),
+                Sheet::ConfirmLarge => self.confirm_large_sheet(),
+                Sheet::ConfirmDupes => self.confirm_dupes_sheet(),
+            };
+            // Dim to focus: a modal sheet over a scrim, as on macOS.
+            let overlay = container(center(card))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_| container::Style { background: Some(alpha(Color::BLACK, 0.22).into()), ..Default::default() });
+            layers = layers.push(opaque(overlay));
+        }
+        if !NATIVE_LIGHTS {
+            layers = layers.push(resize_handles());
+        }
+        layers.into()
+    }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let idle = self.busy.is_none();
+        let nav_mode = |m: Mode, icon: &'static [u8], tint: u32| {
+            nav_item(m.title(), icon, rgb(tint), self.page == Page::Cleanup && self.mode == m, idle.then_some(Message::SetMode(m)))
+        };
+        let top: Element<Message> = if NATIVE_LIGHTS {
+            space().height(52).into()
+        } else {
+            mouse_area(container(traffic_lights()).height(52).width(Length::Fill).padding(Padding::new(0.0).left(18)).align_y(Alignment::Center))
+                .on_press(Message::Drag)
+                .into()
+        };
+        let mut tools = column![
+            section("Cleanup"),
+            nav_mode(Mode::Quick, icons::BOLT, 0x007AFF),
+            nav_mode(Mode::Deep, icons::LAYERS, 0x5856D6),
+            nav_mode(Mode::Full, icons::TRASH, 0xFF3B30),
+            nav_mode(Mode::Privacy, icons::SHIELD, 0x30B0C7),
+            nav_mode(Mode::ScanOnly, icons::SEARCH, 0x8E8E93),
+            nav_item("Duplicate Finder", icons::LAYERS, rgb(0x5AC8FA), self.page == Page::Dupes, idle.then_some(Message::Go(Page::Dupes))),
+            nav_item("Large Files", icons::DRIVE, rgb(0xFF2D55), self.page == Page::Large, idle.then_some(Message::Go(Page::Large))),
+            nav_item("Disk Space", icons::GRID, rgb(0xAF52DE), self.page == Page::Disk, idle.then_some(Message::Go(Page::Disk))),
+            section("System"),
+            nav_item("Monitor", icons::CLOCK, rgb(0x34C759), self.page == Page::Monitor, idle.then_some(Message::Go(Page::Monitor))),
+            nav_item("Startup Items", icons::BOLT, rgb(0xFF9500), self.page == Page::Startup, idle.then_some(Message::Go(Page::Startup))),
+            nav_item("System Optimization", icons::UPDATE, rgb(0x007AFF), self.page == Page::Optimize, idle.then_some(Message::Go(Page::Optimize))),
+            nav_item("System Maintenance", icons::SHIELD, rgb(0x5856D6), self.page == Page::Maintain, idle.then_some(Message::Go(Page::Maintain))),
+            section("Tools"),
+            nav_item("Storage Settings", icons::DRIVE, rgb(0x34C759), false, Some(Message::OpenStorage)),
+        ]
+        .spacing(2);
+        if cfg!(windows) {
+            tools = tools.push(nav_item("App Uninstaller", icons::GRID, rgb(0xFF9500), self.page == Page::Uninstaller, idle.then_some(Message::OpenUninstaller)));
+        }
+        tools = tools.push(nav_item("Cleanup Logs", icons::DOC, rgb(0x636366), false, Some(Message::OpenLogs)));
+
+        let brand = row![
+            svg(svg::Handle::from_memory(include_bytes!("../assets/Still.svg").as_slice())).width(40).height(40),
+            column![text("Still").size(16).font(SEMIBOLD).color(LABEL), text("System Care").size(11).color(SECONDARY)],
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let mut access = column![
+            row![icon(icons::SHIELD, 12.0, SECONDARY), text(if self.admin { "Administrator access" } else { "Standard access" }).size(12).font(SEMIBOLD).color(LABEL)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            text("System files and essential components are never touched.").size(11).color(SECONDARY),
+        ]
+        .spacing(4);
+        if !self.admin && sys::CAN_ELEVATE {
+            access = access.push(container(push_button("Open as Administrator…", None, idle.then_some(Message::Elevate)).padding([4, 10])).padding(Padding::new(0.0).top(5)));
+        }
+
+        let footer = column![card(access.into()).padding([10, 12]), self.update_panel()].spacing(10);
+
+        container(
+            column![
+                top,
+                container(brand).padding(Padding::new(0.0).left(8).bottom(6)),
+                scrollable(tools).height(Length::Fill).direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(4).scroller_width(4).margin(2))),
+                nav_item("Operation History", icons::CLOCK, rgb(0x636366), self.page == Page::History, idle.then_some(Message::Go(Page::History))),
+                nav_item("Settings", icons::SHIELD, rgb(0x8E8E93), self.page == Page::Settings, idle.then_some(Message::Go(Page::Settings))),
+                space().height(8),
+                footer,
+            ]
+            .padding(Padding::new(0.0).left(10).right(10).bottom(14)),
+        )
+        .width(232)
+        .height(Length::Fill)
+        .style(|_| container::Style {
+            background: Some(rgb(0xECECF0).into()),
+            border: Border { color: rgb(0xD9D9DE), width: 0.0, radius: 0.0.into() },
+            ..Default::default()
+        })
+        .into()
+    }
+
+    fn update_panel(&self) -> Element<'_, Message> {
+        let idle = self.busy.is_none();
+        let version = format!("Version {}", update::CURRENT);
+        let body: Element<Message> = match &self.updates {
+            Updates::Off => column![
+                text(format!("{version} · Automatic checks off")).size(11).color(TERTIARY),
+                link("Check for Updates", idle.then_some(Message::CheckUpdates)),
+            ].spacing(2).into(),
+            Updates::Checking => text(format!("{version} · Checking for updates…")).size(11).color(TERTIARY).into(),
+            Updates::UpToDate => column![
+                text(format!("{version} · Up to date")).size(11).color(TERTIARY),
+                link("Check for Updates", idle.then_some(Message::CheckUpdates)),
+            ].spacing(2).into(),
+            Updates::Failed(e) => column![
+                text(format!("{version} · Couldn't check for updates")).size(11).color(TERTIARY),
+                text(e.as_str()).size(10).color(TERTIARY),
+                link("Try Again", idle.then_some(Message::CheckUpdates)),
+            ].spacing(2).into(),
+            Updates::Available(rel) => {
+                let label = if self.busy == Some(Busy::Updating) { "Installing…" } else { "Install & Restart" };
+                return card(
+                    column![
+                        row![icon(icons::UPDATE, 13.0, ACCENT), text(format!("Still {} is available", rel.version)).size(12).font(SEMIBOLD).color(LABEL)].spacing(6).align_y(Alignment::Center),
+                        text(if rel.notes.is_empty() { "A newer version is ready to install." } else { rel.notes.lines().next().unwrap_or_default() }).size(11).color(SECONDARY),
+                        container(push_button(label, Some(ACCENT), idle.then_some(Message::InstallUpdate)).padding([4, 10])).padding(Padding::new(0.0).top(4)),
+                    ]
+                    .spacing(4)
+                    .into(),
+                )
+                .padding([10, 12])
+                .into();
+            }
+        };
+        container(body).padding(Padding::new(0.0).left(4)).into()
+    }
+
+    fn uninstaller_view(&self) -> Element<'_, Message> {
+        let idle = self.busy.is_none();
+        let toolbar = mouse_area(
+            container(text("App Uninstaller").size(15).font(SEMIBOLD).color(LABEL)).height(52).width(Length::Fill).padding(Padding::new(0.0).left(28)).align_y(Alignment::Center),
+        )
+        .on_press(Message::Drag);
+        fn pane<'a>(c: Element<'a, Message>) -> Element<'a, Message> {
+            scrollable(container(c).padding(Padding::new(0.0).right(10))).height(Length::Fill).into()
+        }
+
+        let mut apps = column![].spacing(2);
+        for (i, a) in self.u_apps.iter().enumerate() {
+            let picked = self.u_pick == Some(i);
+            let sub = [a.publisher.as_str(), a.version.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
+            apps = apps.push(
+                button(column![text(&a.name).size(13).color(LABEL), text(sub).size(11).color(SECONDARY)].spacing(1).width(Length::Fill))
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .on_press_maybe(idle.then_some(Message::UPick(i)))
+                    .style(move |_, st| button::Style {
+                        background: Some(if picked { alpha(ACCENT, 0.16) } else if matches!(st, button::Status::Hovered) { alpha(Color::BLACK, 0.05) } else { Color::TRANSPARENT }.into()),
+                        text_color: LABEL,
+                        border: Border { radius: 6.0.into(), ..Default::default() },
+                        ..Default::default()
+                    }),
+            );
+        }
+        let picked = self.u_pick.is_some();
+        let left_col = column![
+            text("Installed apps").size(13).font(SEMIBOLD).color(LABEL),
+            container(pane(apps.into())).height(Length::Fill),
+            row![
+                push_button("Uninstall & Scan", Some(ACCENT), (idle && picked).then_some(Message::URun)).padding([6, 14]),
+                push_button("Scan Leftovers", None, (idle && picked).then_some(Message::UScan)).padding([6, 14]),
+            ]
+            .spacing(8),
+        ]
+        .spacing(8)
+        .width(340);
+
+        let mut backups = column![].spacing(2);
+        for (i, b) in self.u_backups.iter().enumerate() {
+            backups = backups.push(
+                row![
+                    text(format!("{} · {} item{}", b.app, b.entries, if b.entries == 1 { "" } else { "s" })).size(12).color(LABEL).width(Length::Fill),
+                    text(&b.created).size(11).color(SECONDARY),
+                    push_button("Restore", None, idle.then_some(Message::URestore(i))).padding([3, 10]),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
+        if self.u_backups.is_empty() {
+            backups = backups.push(text("No backups yet. Turn on backups in Settings to be able to roll back.").size(12).color(SECONDARY));
+        }
+        let right_col = column![
+            text("Backups").size(13).font(SEMIBOLD).color(LABEL),
+            container(pane(backups.into())).height(Length::Fill),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+
+        column![
+            toolbar,
+            container(row![left_col, right_col].spacing(24)).height(Length::Fill).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
+            column![hrule(), container(text(&self.u_msg).size(12).color(SECONDARY)).padding([12, 28]).width(Length::Fill)
+                .style(|_| container::Style { background: Some(rgb(0xFAFAFB).into()), ..Default::default() })],
+        ]
+        .into()
+    }
+
+    fn content(&self) -> Element<'_, Message> {
+        match self.page { Page::Uninstaller => return self.uninstaller_view(), Page::Dupes => return self.dupes_view(), Page::Startup => return self.startup_view(), Page::Optimize => return self.optimize_view(), Page::Maintain => return self.maintain_view(), Page::Monitor => return self.monitor_view(), Page::Settings => return self.settings_view(), Page::Large => return self.large_view(), Page::History => return self.history_view(), Page::Disk => return self.disk_view(), Page::Cleanup => {} }
+        let toolbar = mouse_area(
+            container(text(self.mode.title()).size(15).font(SEMIBOLD).color(LABEL))
+                .height(52)
+                .width(Length::Fill)
+                .padding(Padding::new(0.0).left(28))
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::Drag);
+
+        let selected_bytes: u64 = self.selected().map(|i| i.bytes).sum();
+        let (free, used, sub) = match self.disk {
+            Some((free, total)) if total > 0 => {
+                let used = (total - free) as f32 / total as f32;
+                (size_text(free), used, format!("of {} · {:.0}% used", size_text(total), used * 100.0))
+            }
+            _ => ("—".into(), 0.0, String::new()),
+        };
+        let stats = card(
+            column![
+                row![
+                    stat(if cfg!(windows) { "Available on Windows drive" } else { "Available on disk" }, free, LABEL, Some(sub)),
+                    vrule(),
+                    stat("Selected size", size_text(selected_bytes), ACCENT, None),
+                    vrule(),
+                    stat("Selected items", self.selected().count().to_string(), LABEL, None),
+                ]
+                .spacing(18),
+                progress_bar(0.0..=1.0, used).girth(6).style(|_| progress_bar::Style {
+                    background: rgb(0xE5E5EA).into(),
+                    bar: ACCENT.into(),
+                    border: Border { radius: 3.0.into(), ..Default::default() },
+                }),
+            ]
+            .spacing(12)
+            .into(),
+        )
+        .padding([14, 18]);
+
+        let can = self.can_select() && !self.items.is_empty();
+        let mut links = row![].spacing(14);
+        if self.mode != Mode::ScanOnly {
+            links = links.push(link("Select Routine", can.then_some(Message::SelectRoutine)));
+            links = links.push(link("Deselect All", can.then_some(Message::DeselectAll)));
+        }
+        let hint = if self.scanned { format!("{} items found. Sizes exclude files Still can't read.", self.items.len()) } else { "Scan first. Nothing is removed until you approve.".into() };
+        let header = row![
+            column![text("Cleanup targets").size(13).font(SEMIBOLD).color(LABEL), text(hint).size(11).color(SECONDARY)].spacing(2).width(Length::Fill),
+            links,
+        ]
+        .align_y(Alignment::End);
+
+        let list: Element<Message> = if self.items.is_empty() { self.empty_state() } else { self.item_list() };
+
+        let busy_dot: Element<Message> = if self.busy.is_some() { icon(icons::CLOCK, 14.0, TERTIARY) } else { space().width(0).into() };
+        let clean_color = if self.mode == Mode::Full { RED } else { ACCENT };
+        let mut actions = row![push_button("Scan", None, self.busy.is_none().then_some(Message::Scan)).padding([6, 18])].spacing(10);
+        if self.mode != Mode::ScanOnly {
+            let ready = self.busy.is_none() && self.selected().count() > 0;
+            actions = actions.push(push_button("Clean Selected", Some(clean_color), ready.then_some(Message::AskClean)).padding([6, 18]));
+        }
+        let bottom = column![
+            hrule(),
+            container(row![busy_dot, text(&self.status).size(12).color(SECONDARY).width(Length::Fill), actions].spacing(8).align_y(Alignment::Center))
+                .padding([12, 28])
+                .style(|_| container::Style { background: Some(rgb(0xFAFAFB).into()), ..Default::default() }),
+        ];
+
+        column![
+            toolbar,
+            column![text(self.mode.blurb()).size(13).color(SECONDARY), stats, header].spacing(14).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
+            container(list).height(Length::Fill),
+            bottom,
+        ]
+        .into()
+    }
+
+    fn empty_state(&self) -> Element<'_, Message> {
+        let (title, body) = match (&self.busy, self.scanned) {
+            (Some(Busy::Scanning), _) => ("Scanning…", "This scan makes no changes to your files."),
+            (_, true) => ("Nothing Found", "No accessible items matched this mode. Try another mode."),
+            _ => ("Ready to Scan", "See what's taking up space before making any changes."),
+        };
+        center(
+            column![
+                container(icon(icons::SEARCH, 26.0, ACCENT)).width(56).height(56).center_x(56).center_y(56).style(|_| container::Style {
+                    background: Some(rgb(0xE6F0FF).into()),
+                    border: Border { radius: 14.0.into(), ..Default::default() },
+                    ..Default::default()
+                }),
+                text(title).size(17).font(SEMIBOLD).color(LABEL),
+                text(body).size(13).color(SECONDARY),
+            ]
+            .spacing(8)
+            .align_x(Alignment::Center),
+        )
+        .into()
+    }
+
+    fn item_list(&self) -> Element<'_, Message> {
+        // Group rows by category, keeping scan order.
+        let mut groups: Vec<(&str, Vec<usize>)> = vec![];
+        for (i, it) in self.items.iter().enumerate() {
+            match groups.iter_mut().find(|(g, _)| *g == it.target.group) {
+                Some((_, v)) => v.push(i),
+                None => groups.push((&it.target.group, vec![i])),
+            }
+        }
+        let enabled = self.can_select();
+        let mut col = column![].spacing(6);
+        for (gi, (name, idx)) in groups.into_iter().enumerate() {
+            col = col.push(container(text(name).size(12).font(SEMIBOLD).color(SECONDARY)).padding(Padding::new(0.0).left(4).top(if gi == 0 { 0.0 } else { 12.0 })));
+            let mut rows = column![];
+            for (n, i) in idx.into_iter().enumerate() {
+                if n > 0 { rows = rows.push(container(hrule()).padding(Padding::new(0.0).left(44))); }
+                rows = rows.push(item_row(&self.items[i], i, enabled));
+            }
+            col = col.push(card(rows.into()));
+        }
+        scrollable(container(col).padding(Padding::new(0.0).left(28).right(28).bottom(16)))
+            .height(Length::Fill)
+            .direction(scrollable::Direction::Vertical(scrollable::Scrollbar::new().width(6).scroller_width(6).margin(3)))
+            .style(|t, s| {
+                let mut st = scrollable::default(t, s);
+                st.vertical_rail.background = None;
+                st.vertical_rail.border = Border::default();
+                st.vertical_rail.scroller.background = alpha(Color::BLACK, 0.28).into();
+                st.vertical_rail.scroller.border = Border { radius: 3.0.into(), ..Default::default() };
+                st
+            })
+            .into()
+    }
+
+    /// The step after an uninstall: a sheet listing what was left behind. Delete or keep.
+    fn leftovers_sheet(&self) -> Element<'_, Message> {
+        let name = self.u_pick.and_then(|i| self.u_apps.get(i)).map(|a| a.name.as_str()).unwrap_or("the app");
+        let mut list = column![].spacing(2);
+        for (i, l) in self.u_left.iter().enumerate() {
+            let size = if l.kind == uninstall::Kind::Dir { size_text(l.bytes) } else { "Registry".into() };
+            list = list.push(
+                row![
+                    checkbox(l.selected).size(16).on_toggle(move |_| Message::UToggle(i)),
+                    text(&l.path).size(12).color(LABEL).width(Length::Fill),
+                    text(size).size(11).color(SECONDARY),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .padding([4, 0]),
+            );
+        }
+        let n = self.u_left.len();
+        let picked = self.u_left.iter().filter(|l| l.selected).count();
+        let mut body = column![
+            text(if n == 0 { "No Leftovers Found".to_string() } else { format!("{n} Leftover Item{} from {name}", if n == 1 { "" } else { "s" }) }).size(15).font(SEMIBOLD).color(LABEL),
+            text(if n == 0 { "Nothing was left behind.".to_string() } else if self.settings.backup { "Delete these, or keep them. A backup is saved first, so you can restore later.".to_string() } else { "Delete these, or keep them. Backups are off, so deleted items can't be restored.".to_string() }).size(13).color(SECONDARY),
+        ]
+        .spacing(8);
+        if n > 0 {
+            body = body.push(container(scrollable(container(list).padding(Padding::new(0.0).right(10)))).height(Length::Fixed(220.0)));
+            body = body.push(container(row![
+                push_button("Keep", None, Some(Message::CloseSheet)),
+                push_button("Delete Selected", Some(RED), (picked > 0).then_some(Message::UDelete)),
+            ].spacing(10)).align_right(Length::Fill));
+        } else {
+            body = body.push(container(push_button("Done", Some(ACCENT), Some(Message::CloseSheet))).align_right(Length::Fill));
+        }
+        sheet_card(body.into())
+    }
+
+    fn confirm_sheet(&self) -> Element<'_, Message> {
+        let n = self.selected().count();
+        let high = self.selected().filter(|i| i.target.risk == Risk::High).count();
+        let mut body = column![
+            text(format!("Clean {n} selected item{}?", if n == 1 { "" } else { "s" })).size(15).font(SEMIBOLD).color(LABEL),
+            text("Files are deleted permanently, not moved to the Trash or Recycle Bin. Close other apps first. Files that changed since the scan are checked again.").size(13).color(SECONDARY),
+        ]
+        .spacing(8);
+        if high > 0 {
+            body = body.push(
+                container(text(format!("{high} high-risk item{} selected: apps, personal files or profiles. Back up anything important and pause cloud sync first.", if high == 1 { "" } else { "s" })).size(12).color(rgb(0xB3261E)))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(|_| container::Style { background: Some(rgb(0xFFEEED).into()), border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }),
+            );
+            body = body.push(text("Type PURGE to confirm.").size(12).color(SECONDARY));
+            body = body.push(text_input("PURGE", &self.purge).on_input(Message::PurgeInput).on_submit(Message::ConfirmClean).padding([6, 8]).size(14));
+        }
+        let ok = high == 0 || self.purge == "PURGE";
+        let (label, color) = if high > 0 { ("Delete Permanently", RED) } else { ("Clean", if self.mode == Mode::Full { RED } else { ACCENT }) };
+        body = body.push(container(row![push_button("Cancel", None, Some(Message::CloseSheet)), push_button(label, Some(color), ok.then_some(Message::ConfirmClean))].spacing(10)).align_right(Length::Fill).padding(Padding::new(0.0).top(6)));
+        sheet_card(body.into())
+    }
+}
+
+fn report_sheet(r: &Report) -> Element<'_, Message> {
+    let line = |k: &'static str, v: String| row![text(k).size(13).color(SECONDARY).width(Length::Fill), text(v).size(13).color(LABEL)];
+    sheet_card(
+        column![
+            row![icon(icons::CHECK, 18.0, rgb(0x34C759)), text("Cleanup Finished").size(15).font(SEMIBOLD).color(LABEL)].spacing(8).align_y(Alignment::Center),
+            line("Space freed", size_text(r.bytes)),
+            line("Files deleted", r.removed.to_string()),
+            line("Items completed", r.completed.to_string()),
+            line("Skipped or failed", r.failed.to_string()),
+            text("Locked files and files in use are left alone. Scan again to see what remains.").size(12).color(TERTIARY),
+            container(row![push_button("Show Log", None, Some(Message::OpenLog)), push_button("Done", Some(ACCENT), Some(Message::CloseSheet))].spacing(10)).align_right(Length::Fill),
+        ]
+        .spacing(8)
+        .into(),
+    )
+}
+
+// --- Building blocks ------------------------------------------------------------------------
+
+fn storage_settings() -> &'static str {
+    if cfg!(windows) { "ms-settings:storagesense" } else if cfg!(target_os = "macos") { "x-apple.systempreferences:com.apple.settings.Storage" } else { "/" }
+}
+
+
+fn icon<'a>(data: &'static [u8], size: f32, color: Color) -> Element<'a, Message> {
+    svg(svg::Handle::from_memory(data)).width(size).height(size).style(move |_, _| svg::Style { color: Some(color) }).into()
+}
+
+fn section(label: &str) -> Element<'_, Message> {
+    container(text(label).size(11).font(SEMIBOLD).color(TERTIARY)).padding(Padding::new(0.0).left(10).top(14).bottom(4)).into()
+}
+
+fn nav_item<'a>(label: &'a str, glyph: &'static [u8], tint: Color, selected: bool, msg: Option<Message>) -> Element<'a, Message> {
+    let tile = container(icon(glyph, 13.0, WHITE)).width(22).height(22).center_x(22).center_y(22).style(move |_| container::Style {
+        background: Some(tint.into()),
+        border: Border { radius: 6.0.into(), ..Default::default() },
+        ..Default::default()
+    });
+    button(row![tile, text(label).size(13)].spacing(9).align_y(Alignment::Center))
+        .width(Length::Fill)
+        .padding([5, 8])
+        .on_press_maybe(msg)
+        .style(move |_, status| {
+            let bg = match status {
+                _ if selected => Some(rgb(0xDADADF)),
+                button::Status::Pressed => Some(alpha(Color::BLACK, 0.08)),
+                _ => None,
+            };
+            button::Style {
+                background: bg.map(Into::into),
+                text_color: if status == button::Status::Disabled && !selected { TERTIARY } else { LABEL },
+                border: Border { radius: 6.0.into(), ..Default::default() },
+                ..Default::default()
+            }
+        })
+        .into()
+}
+
+/// macOS push button. `fill` = primary (coloured) style; None = white secondary.
+fn push_button(label: &str, fill: Option<Color>, msg: Option<Message>) -> button::Button<'_, Message> {
+    button(text(label).size(13).font(Font { weight: font::Weight::Medium, ..BASE_FONT }))
+        .padding([6, 14])
+        .on_press_maybe(msg)
+        .style(move |_, status| {
+            let (bg, fg, edge) = match fill {
+                Some(c) => (c, WHITE, Color::TRANSPARENT),
+                None => (WHITE, LABEL, rgb(0xD2D2D7)),
+            };
+            let bg = match status {
+                button::Status::Pressed => Color { r: bg.r * 0.88, g: bg.g * 0.88, b: bg.b * 0.88, a: 1.0 },
+                button::Status::Disabled => alpha(bg, 0.45),
+                _ => bg,
+            };
+            button::Style {
+                background: Some(bg.into()),
+                text_color: if status == button::Status::Disabled { alpha(fg, 0.6) } else { fg },
+                border: Border { color: edge, width: if fill.is_some() { 0.0 } else { 1.0 }, radius: 7.0.into() },
+                shadow: Shadow { color: alpha(Color::BLACK, 0.08), offset: Vector::new(0.0, 0.5), blur_radius: 1.5 },
+                snap: true,
+            }
+        })
+}
+
+fn link(label: &str, msg: Option<Message>) -> Element<'_, Message> {
+    button(text(label).size(13)).padding(0).on_press_maybe(msg).style(|_, status| button::Style {
+        text_color: match status {
+            button::Status::Pressed => alpha(ACCENT, 0.5),
+            button::Status::Disabled => alpha(ACCENT, 0.35),
+            _ => ACCENT,
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn card(content: Element<'_, Message>) -> container::Container<'_, Message> {
+    container(content).width(Length::Fill).style(|_| container::Style {
+        background: Some(WHITE.into()),
+        border: Border { color: SEPARATOR, width: 1.0, radius: 10.0.into() },
+        ..Default::default()
+    })
+}
+
+fn sheet_card(content: Element<'_, Message>) -> Element<'_, Message> {
+    container(content).width(420).padding(22).style(|_| container::Style {
+        background: Some(WHITE.into()),
+        border: Border { color: alpha(Color::BLACK, 0.08), width: 1.0, radius: 12.0.into() },
+        shadow: Shadow { color: alpha(Color::BLACK, 0.25), offset: Vector::new(0.0, 12.0), blur_radius: 40.0 },
+        ..Default::default()
+    })
+    .into()
+}
+
+fn stat(label: &str, value: String, color: Color, sub: Option<String>) -> Element<'_, Message> {
+    let mut c = column![text(label).size(11).color(SECONDARY), text(value).size(24).font(SEMIBOLD).color(color)].spacing(2).width(Length::Fill);
+    if let Some(s) = sub { c = c.push(text(s).size(11).color(TERTIARY)); }
+    c.into()
+}
+
+fn vrule<'a>() -> Element<'a, Message> {
+    container(space()).width(1).height(44).style(|_| container::Style { background: Some(SEPARATOR.into()), ..Default::default() }).into()
+}
+
+fn hrule<'a>() -> Element<'a, Message> {
+    container(space()).height(1).width(Length::Fill).style(|_| container::Style { background: Some(rgb(0xECECF0).into()), ..Default::default() }).into()
+}
+
+fn item_row(it: &Item, i: usize, enabled: bool) -> Element<'_, Message> {
+    let mut cb = checkbox(it.selected).size(16).style(|_, status| {
+        let (on, disabled) = match status {
+            checkbox::Status::Active { is_checked } | checkbox::Status::Hovered { is_checked } => (is_checked, false),
+            checkbox::Status::Disabled { is_checked } => (is_checked, true),
+        };
+        let a = if disabled { 0.45 } else { 1.0 };
+        checkbox::Style {
+            background: alpha(if on { ACCENT } else { WHITE }, a).into(),
+            icon_color: WHITE,
+            border: Border { color: alpha(if on { ACCENT } else { rgb(0xC7C7CC) }, a), width: 1.0, radius: 4.0.into() },
+            text_color: None,
+        }
+    });
+    if enabled { cb = cb.on_toggle(move |v| Message::Set(i, v)); }
+
+    let mut name = row![text(&it.target.name).size(13).color(LABEL)].spacing(8).align_y(Alignment::Center);
+    if it.target.risk != Risk::Normal {
+        let high = it.target.risk == Risk::High;
+        name = name.push(
+            container(text(if high { "High risk" } else { "Review" }).size(10.5).font(SEMIBOLD).color(if high { rgb(0xD70015) } else { rgb(0xB25000) }))
+                .padding([1, 6])
+                .style(move |_| container::Style {
+                    background: Some(if high { rgb(0xFFE5E3) } else { rgb(0xFFF1DC) }.into()),
+                    border: Border { radius: 4.0.into(), ..Default::default() },
+                    ..Default::default()
+                }),
+        );
+    }
+    let size: Element<Message> = if it.target.kind == engine::Kind::Files {
+        column![text(size_text(it.bytes)).size(13).color(SECONDARY), text(format!("{} file{}", it.count, if it.count == 1 { "" } else { "s" })).size(11).color(TERTIARY)]
+            .align_x(Alignment::End)
+            .into()
+    } else {
+        text("—").size(13).color(SECONDARY).into()
+    };
+    let line = row![
+        container(cb).width(20),
+        column![name, text(&it.target.path).size(11).color(TERTIARY).wrapping(text::Wrapping::None)].spacing(2).width(Length::Fill).clip(true),
+        size,
+    ]
+    .spacing(12)
+    .padding([9, 14])
+    .align_y(Alignment::Center);
+    // Clicking anywhere on the row toggles it, like a macOS list.
+    let area = mouse_area(line);
+    if enabled { area.on_press(Message::Toggle(i)).into() } else { area.into() }
+}
+
+/// Invisible edge and corner grips: a borderless window has no native resize border.
+fn resize_handles<'a>() -> Element<'a, Message> {
+    use iced::mouse::Interaction as I;
+    use window::Direction as D;
+    const EDGE: f32 = 5.0;
+    let grip = |dir: D, cursor: I, w: Length, h: Length| -> Element<'a, Message> {
+        mouse_area(space().width(w).height(h)).on_press(Message::Resize(dir)).interaction(cursor).into()
+    };
+    let fixed = Length::Fixed(EDGE);
+    column![
+        row![grip(D::NorthWest, I::ResizingDiagonallyDown, fixed, fixed), grip(D::North, I::ResizingVertically, Length::Fill, fixed), grip(D::NorthEast, I::ResizingDiagonallyUp, fixed, fixed)],
+        row![grip(D::West, I::ResizingHorizontally, fixed, Length::Fill), space().width(Length::Fill), grip(D::East, I::ResizingHorizontally, fixed, Length::Fill)].height(Length::Fill),
+        row![grip(D::SouthWest, I::ResizingDiagonallyUp, fixed, fixed), grip(D::South, I::ResizingVertically, Length::Fill, fixed), grip(D::SouthEast, I::ResizingDiagonallyDown, fixed, fixed)],
+    ]
+    .into()
+}
+
+fn traffic_lights<'a>() -> Element<'a, Message> {
+    let light = |fill: u32, glyph: Option<&'static [u8]>, msg: Message| {
+        let inner: Element<Message> = match glyph {
+            Some(g) => center(icon(g, 8.0, alpha(Color::BLACK, 0.55))).into(),
+            None => space().into(),
+        };
+        button(inner).width(12).height(12).padding(0).on_press(msg).style(move |_, status| button::Style {
+            background: Some(if status == button::Status::Pressed { Color { a: 1.0, ..alpha(rgb(fill), 0.75) } } else { rgb(fill) }.into()),
+            border: Border { color: alpha(Color::BLACK, 0.12), width: 0.5, radius: 6.0.into() },
+            ..Default::default()
+        })
+    };
+    let lights = |glyphs: bool| -> Element<'a, Message> {
+        row![
+            light(0xFF5F57, glyphs.then_some(icons::X), Message::Close),
+            light(0xFEBC2E, glyphs.then_some(icons::MINUS), Message::Minimize),
+            light(0x28C840, glyphs.then_some(icons::PLUS), Message::ToggleMaximize),
+        ]
+        .spacing(8)
+        .into()
+    };
+    // Glyphs appear when the group is hovered, as on macOS.
+    hover(lights(false), lights(true))
+}

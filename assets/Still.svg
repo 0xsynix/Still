@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+ <!-- Still app icon: macOS icon grid (824px body at 100,100), pure vector, no raster -->
+ <defs>
+  <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+   <stop offset="0" stop-color="#6ED4FF"/>
+   <stop offset="1" stop-color="#0A64F0"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="0.5" cy="0.18" r="0.75">
+   <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.38"/>
+   <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="spark" x1="0" y1="0" x2="0" y2="1">
+   <stop offset="0" stop-color="#FFFFFF"/>
+   <stop offset="1" stop-color="#DDEEFF"/>
+  </linearGradient>
+  <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+   <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#0B2A66" flood-opacity="0.28"/>
+  </filter>
+ </defs>
+ <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+ <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#glow)"/>
+ <rect x="101.5" y="101.5" width="821" height="821" rx="183.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="3"/>
+ <path d="M492 298C510 470 570 530 742 548C570 566 510 626 492 798C474 626 414 566 242 548C414 530 474 470 492 298Z" fill="url(#spark)"/>
+ <path d="M718 226C725 289 747 311 810 318C747 325 725 347 718 410C711 347 689 325 626 318C689 311 711 289 718 226Z" fill="#FFFFFF" fill-opacity="0.92"/>
+</svg>

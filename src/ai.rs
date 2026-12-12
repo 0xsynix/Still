@@ -1,0 +1,91 @@
+//! Smart recommendations from a small local model (Qwen 2.5 0.5B) served by Ollama.
+//! Everything stays on the machine. If Ollama or the model is missing, callers fall back to
+//! built-in rules, so no feature depends on the model being there.
+
+use std::time::Duration;
+
+pub const MODEL: &str = "qwen2.5:0.5b";
+const HOST: &str = "http://127.0.0.1:11434";
+
+fn agent(secs: u64) -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(secs))).build().into()
+}
+
+/// True when Ollama is running and has the model.
+pub fn ready() -> bool {
+    agent(3)
+        .get(&format!("{HOST}/api/tags"))
+        .call()
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .is_some_and(|b| b.contains("qwen2.5:0.5b"))
+}
+
+/// Starts Ollama (if installed but idle) and downloads the model. Blocks until done.
+pub fn setup() -> Result<(), String> {
+    if ready() { return Ok(()) }
+    let exe = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("Programs").join("Ollama").join("ollama.exe"))
+        .filter(|p| p.exists()).unwrap_or_else(|| "ollama".into());
+    let alive = agent(2).get(&format!("{HOST}/api/version")).call().is_ok();
+    if !alive {
+        let _ = std::process::Command::new(&exe).arg("serve").spawn();
+        for _ in 0..20 { std::thread::sleep(Duration::from_millis(500)); if agent(2).get(&format!("{HOST}/api/version")).call().is_ok() { break } }
+    }
+    let body = serde_json::json!({"model": MODEL, "stream": false}).to_string();
+    agent(1800).post(&format!("{HOST}/api/pull")).header("Content-Type", "application/json").send(body)
+        .map_err(|e| format!("Couldn't download the model ({e}). Install Ollama from ollama.com first."))?;
+    if ready() { Ok(()) } else { Err("The model didn't finish downloading.".into()) }
+}
+
+fn generate(prompt: &str) -> Option<String> {
+    let body = serde_json::json!({
+        "model": MODEL, "prompt": prompt, "stream": false, "format": "json",
+        "options": {"temperature": 0.0, "num_predict": 200}
+    }).to_string();
+    let mut r = agent(45).post(&format!("{HOST}/api/generate")).header("Content-Type", "application/json").send(body).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&r.body_mut().read_to_string().ok()?).ok()?;
+    v["response"].as_str().map(str::to_string)
+}
+
+/// Asks the model which of `items` (id, description) best match `goal`.
+/// Returns only ids that exist in `items`, or None if the model is unavailable or unusable.
+pub fn pick(goal: &str, items: &[(String, String)]) -> Option<Vec<String>> {
+    if items.is_empty() || !ready() { return None }
+    let list: String = items.iter().map(|(id, d)| format!("{id}: {d}\n")).collect();
+    let prompt = format!(
+        "{goal}\nChoose from this list. Answer ONLY with JSON like {{\"ids\": [\"a\", \"b\"]}} using ids from the list.\n{list}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&generate(&prompt)?).ok()?;
+    let ids: Vec<String> = v["ids"].as_array()?.iter().filter_map(|x| x.as_str()).filter(|id| items.iter().any(|(i, _)| i == id)).map(str::to_string).collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Returns the position (0-based) of the copy to keep among `paths`, or None.
+pub fn keep_index(paths: &[String]) -> Option<usize> {
+    let items: Vec<(String, String)> = paths.iter().enumerate().map(|(i, p)| (i.to_string(), p.clone())).collect();
+    let ids = pick("These files are identical copies. Pick the ONE copy worth keeping: the one in the most deliberate, permanent location (not Downloads, Temp, or a 'copy' name).", &items)?;
+    ids.first()?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore = "needs Ollama running with qwen2.5:0.5b"]
+    fn live_model_picks_valid_ids() {
+        let items: Vec<(String, String)> = [("a", "Discord (Chat app)"), ("b", "Realtek audio driver"), ("c", "Spotify (Music player)")].map(|(i, d)| (i.into(), d.into())).to_vec();
+        let ids = super::pick("Which startup programs are not needed at login? Never pick drivers.", &items).expect("model answered");
+        println!("model picked {ids:?}");
+        assert!(ids.iter().all(|i| ["a", "b", "c"].contains(&i.as_str())));
+    }
+
+    #[test]
+    fn pick_is_none_without_items() { assert!(super::pick("x", &[]).is_none()); }
+}
+
+/// A short plain-language explanation of what an item does and what changing it risks.
+pub fn explain(title: &str, detail: &str) -> Option<String> {
+    if !ready() { return None }
+    let prompt = format!("Explain in at most two short plain sentences what this does on a computer and whether it is safe to change. Answer ONLY with JSON {{\"text\": \"...\"}}.\nItem: {title}\nDetail: {detail}");
+    let v: serde_json::Value = serde_json::from_str(&generate(&prompt)?).ok()?;
+    v["text"].as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}

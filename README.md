@@ -1,0 +1,66 @@
+# Still
+
+A fast, careful disk cleanup app for Windows, macOS (Apple Silicon and Intel) and Linux.
+Native Rust with an [iced](https://iced.rs) interface styled after macOS.
+
+## Modes
+
+| Mode | What it finds |
+|---|---|
+| Quick Clean | Temporary files, browser caches, graphics shader caches, app caches |
+| Deep Clean | Adds developer/asset caches, crash reports, and (Windows, admin) DISM component cleanup |
+| Full Purge | Adds personal folders, and on Windows: app uninstalls via WinGet, optional Store apps, old user profiles. All unchecked by default; typing `PURGE` is required |
+| Privacy Cleanup | Recent-file lists and browser site data (cookies, local storage). Close browsers first |
+| Scan Only | Everything, with deletion disabled |
+
+## More tools
+
+| Page | What it does |
+|---|---|
+| Duplicate Finder | Finds identical files (blake3). Manual, Select All, or Smart Recommendation (local AI); always keeps one copy; confirms before deleting |
+| Large Files / Disk Space | Biggest files over 100 MB with Smart Recommendation, and a folder-by-folder size browser |
+| Monitor | Live CPU, per-core, memory, disk and GPU usage and temperatures |
+| Startup Items | Lists startup entries and toggles them (Windows registry, macOS LaunchAgents, Linux autostart) |
+| System Optimization / Maintenance | Reversible privacy and performance tweaks, driver and repair suggestions (Windows) |
+| App Uninstaller | Runs the app's uninstaller, then offers leftover files and registry keys to delete or keep |
+| Operation History / Settings | Logs and backups; launch at login, backups, auto-update, scan exclusions, optional local AI (Ollama + qwen2.5:0.5b) |
+
+## Safety
+
+- Only files are deleted, permanently (no Recycle Bin / Trash). Empty folders stay.
+- Never follows symlinks, junctions or other reparse points, and skips cloud-only (OneDrive) files.
+- Skips files modified in the last 10 minutes (except in personal folders).
+- Never touches drive roots, network paths, its own folder or its log folder.
+- Every folder's full path is re-verified right before its files are deleted.
+- Logs every run: `%LOCALAPPDATA%\StillCleanup\Logs`, `~/Library/Logs/Still`, or `~/.local/state/still/logs`.
+
+## Updates
+
+Still checks this repository's latest GitHub Release on start and offers **Install & Restart**
+when a newer version has an asset for your platform (`Still.exe`, `Still-macos-arm64`,
+`Still-macos-x64`, `Still-linux-x64`).
+
+To publish: bump `version` in `Cargo.toml`, commit, then tag and push:
+
+```
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+The `release` workflow builds every platform, runs the tests and attaches the binaries
+(plus a zipped `Still.app` for each Mac) to the release.
+
+## macOS first launch
+
+The app is ad-hoc signed, not notarized. The first time, right-click **Still.app** and choose
+**Open**, or run `xattr -dr com.apple.quarantine /Applications/Still.app`.
+
+## Build
+
+```
+cargo build --release
+cargo test --release
+cargo test --release -- --ignored --nocapture   # scan/delete timing benchmarks
+```
+
+`assets/render-icon.ps1` regenerates `Still.png` / `Still.ico` from the vector icon (Windows).
