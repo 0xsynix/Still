@@ -1,3 +1,7 @@
+## Still 1.0.1
+- Use native window controls on Windows and Linux. Thanks to [@0xsynix](https://github.com/0xsynix) for reporting [issue #1](https://github.com/syrrnight/Still/issues/1).
+- Build version code: 2.
+
 ## Still 1.0.0
 
 First release of Still: a fast, careful system-care app for Windows, macOS (Apple Silicon and Intel) and Linux, built in Rust with a macOS-style interface (dark by default).

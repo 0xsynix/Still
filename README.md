@@ -47,19 +47,19 @@ Still checks this repository's latest GitHub Release on start and offers **Insta
 when a newer version has an asset for your platform (`Still.exe`, `Still-macos-arm64`,
 `Still-macos-x64`, `Still-linux-x64`).
 
-To publish: bump `version` in `Cargo.toml`, commit, then tag and push:
+To publish: bump `version` and `[package.metadata.still].build-version-code` in `Cargo.toml`, update `RELEASE_NOTES.md` and `.github/release-notes-vX.Y.Z.md`, commit, then tag and push:
 
 ```
-git tag v1.0.1
-git push origin v1.0.1
+git tag v1.0.2
+git push origin v1.0.2
 ```
 
-The `release` workflow builds every platform, runs the tests and attaches the binaries
-(plus a zipped `Still.app` for each Mac) to the release.
+The `release` workflow builds every platform, runs the tests and packages artifacts in Rust.
+macOS releases include a zipped `.app` bundle and a raw binary for the updater.
 
 ## macOS first launch
 
-The app is ad-hoc signed, not notarized. The first time, right-click **Still.app** and choose
+The app is unsigned and not notarized. The first time, right-click **Still.app** and choose
 **Open**, or run `xattr -dr com.apple.quarantine /Applications/Still.app`.
 
 ## Build

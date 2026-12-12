@@ -7,6 +7,7 @@ use std::io::Write;
 
 pub const REPO: &str = "syrrnight/Still";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD_VERSION_CODE: &str = env!("STILL_BUILD_VERSION_CODE");
 /// Release asset for this platform; the CI workflow uploads one per target.
 pub const ASSET: &str = if cfg!(windows) { "Still.exe" }
     else if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "Still-macos-arm64" }

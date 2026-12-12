@@ -52,8 +52,8 @@ const BASE_FONT: Font = if cfg!(windows) { Font::with_name("Segoe UI") }
     else { Font::DEFAULT };
 const SEMIBOLD: Font = Font { weight: font::Weight::Semibold, ..BASE_FONT };
 
-/// macOS draws its own traffic lights over our sidebar; elsewhere we draw them.
-const NATIVE_LIGHTS: bool = cfg!(target_os = "macos");
+/// Use the platform title bar and window controls on all supported desktop OSes.
+const NATIVE_WINDOW_CONTROLS: bool = cfg!(any(target_os = "macos", target_os = "windows", target_os = "linux"));
 
 fn main() -> iced::Result {
     if std::env::args().any(|a| a == "--widget") {
@@ -65,7 +65,7 @@ fn main() -> iced::Result {
         size: Size::new(1080.0, 720.0),
         min_size: Some(Size::new(860.0, 600.0)),
         position: window::Position::Centered,
-        decorations: NATIVE_LIGHTS,
+        decorations: NATIVE_WINDOW_CONTROLS,
         exit_on_close_request: false,
         icon: window::icon::from_file_data(include_bytes!("../assets/Still.png"), None).ok(),
         ..Default::default()
@@ -608,7 +608,7 @@ impl App {
                 .style(|_| container::Style { background: Some(alpha(Color::BLACK, 0.22).into()), ..Default::default() });
             layers = layers.push(opaque(overlay));
         }
-        if !NATIVE_LIGHTS {
+        if !NATIVE_WINDOW_CONTROLS {
             layers = layers.push(resize_handles());
         }
         layers.into()
@@ -619,7 +619,7 @@ impl App {
         let nav_mode = |m: Mode, icon: &'static [u8], tint: u32| {
             nav_item(m.title(), icon, rgb(tint), self.page == Page::Cleanup && self.mode == m, idle.then_some(Message::SetMode(m)))
         };
-        let top: Element<Message> = if NATIVE_LIGHTS {
+        let top: Element<Message> = if NATIVE_WINDOW_CONTROLS {
             space().height(52).into()
         } else {
             mouse_area(container(traffic_lights()).height(52).width(Length::Fill).padding(Padding::new(0.0).left(18)).align_y(Alignment::Center))
@@ -684,7 +684,7 @@ impl App {
 
     fn update_panel(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
-        let version = format!("Version {}", update::CURRENT);
+        let version = format!("Version {} (build {})", update::CURRENT, update::BUILD_VERSION_CODE);
         let body: Element<Message> = match &self.updates {
             Updates::Off => column![
                 text(format!("{version} · Automatic checks off")).size(11).color(tertiary()),
