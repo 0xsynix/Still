@@ -4,7 +4,10 @@
 
 <h1 align="center">Still</h1>
 
-A fast, careful disk cleanup app for Windows, macOS (Apple Silicon and Intel) and Linux.
+**Still is a free, open-source system cleaner and PC care app for Windows, macOS (Apple Silicon and Intel) and Linux.** Clean junk files and caches, find duplicate files, uninstall apps with their leftovers, manage startup items, and watch CPU, memory, disk and network live, with an optional taskbar widget.
+
+[**Download the latest release**](https://github.com/syrrnight/Still/releases/latest)
+
 Native Rust with an [iced](https://iced.rs) interface styled after macOS.
 
 ## Modes
@@ -68,3 +71,7 @@ cargo test --release -- --ignored --nocapture   # scan/delete timing benchmarks
 ```
 
 `assets/render-icon.ps1` regenerates `Still.png` / `Still.ico` from the vector icon (Windows).
+
+---
+
+<sub>Keywords: PC cleaner, system cleaner, disk cleanup, junk file remover, duplicate file finder, app uninstaller, startup manager, system monitor, taskbar widget, CCleaner alternative, free, open source, Windows, macOS, Linux, Rust.</sub>
