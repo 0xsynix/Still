@@ -21,14 +21,23 @@ use iced::{font, window, Alignment, Border, Color, Element, Font, Length, Paddin
 use std::collections::HashSet;
 
 // --- Look: Apple system colours (light), 13 pt body, hairline separators -------------------
-const LABEL: Color = rgb(0x1D1D1F);
-const SECONDARY: Color = rgb(0x6E6E73);
-const TERTIARY: Color = rgb(0x8E8E93);
-const SEPARATOR: Color = rgb(0xE3E3E8);
 const ACCENT: Color = rgb(0x007AFF);
 const RED: Color = rgb(0xFF3B30);
-const WINDOW_BG: Color = rgb(0xF5F5F7);
 const WHITE: Color = Color::WHITE;
+
+// Dark is the default; the choice is saved in Settings. Neutrals are functions so the theme can switch live.
+static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn dark() -> bool { DARK.load(std::sync::atomic::Ordering::Relaxed) }
+fn set_dark(on: bool) { DARK.store(on, std::sync::atomic::Ordering::Relaxed) }
+fn pick(light: u32, dark_: u32) -> Color { rgb(if dark() { dark_ } else { light }) }
+fn ink() -> Color { pick(0x1D1D1F, 0xF5F5F7) }
+fn secondary() -> Color { pick(0x6E6E73, 0xA1A1A6) }
+fn tertiary() -> Color { pick(0x8E8E93, 0x8A8A8F) }
+fn separator() -> Color { pick(0xE3E3E8, 0x3A3A3F) }
+fn window_bg() -> Color { pick(0xF5F5F7, 0x1E1E20) }
+fn surface() -> Color { pick(0xFFFFFF, 0x2C2C2E) }
+/// Hover/press tint: darkens on light, lightens on dark.
+fn overlay(a: f32) -> Color { alpha(if dark() { Color::WHITE } else { Color::BLACK }, a) }
 
 const fn rgb(hex: u32) -> Color {
     Color::from_rgb8((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
@@ -73,7 +82,7 @@ fn main() -> iced::Result {
         .title("Still")
         .window(win)
         .default_font(BASE_FONT)
-        .theme(|_: &App| Theme::Light)
+        .theme(|_: &App| if dark() { Theme::Dark } else { Theme::Light })
         .subscription(App::subscription)
         .run()
 }
@@ -103,13 +112,14 @@ enum Sheet { Confirm, Report(Report), Leftovers, ConfirmLarge, ConfirmDupes }
 
 /// User preferences, saved next to the logs.
 #[derive(Debug, Clone)]
-struct Settings { backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
+struct Settings { dark: bool, backup: bool, auto_update: bool, ai_explain: bool, exclusions: Vec<String> }
 
 impl Settings {
     fn path() -> std::path::PathBuf { engine::log_root().with_file_name("settings.json") }
     fn load() -> Self {
         let v: serde_json::Value = std::fs::read(Self::path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         Settings {
+            dark: v["dark"].as_bool().unwrap_or(true),
             backup: v["backup"].as_bool().unwrap_or(true),
             auto_update: v["auto_update"].as_bool().unwrap_or(true),
             ai_explain: v["ai_explain"].as_bool().unwrap_or(false),
@@ -118,7 +128,7 @@ impl Settings {
     }
     fn save(&self) {
         let _ = std::fs::create_dir_all(Self::path().parent().unwrap_or(std::path::Path::new(".")));
-        let _ = std::fs::write(Self::path(), serde_json::json!({"backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
+        let _ = std::fs::write(Self::path(), serde_json::json!({"dark": self.dark, "backup": self.backup, "auto_update": self.auto_update, "ai_explain": self.ai_explain, "exclusions": self.exclusions}).to_string());
     }
 }
 
@@ -188,6 +198,7 @@ enum Message {
     KShow(std::path::PathBuf),
     HLoaded(Vec<(String, std::path::PathBuf, u64)>),
     HOpen(std::path::PathBuf),
+    SetDark(bool),
     SetLogin(bool),
     SetExplain(bool),
     ExclInput(String),
@@ -292,6 +303,7 @@ impl App {
     fn boot() -> (Self, Task<Message>) {
         let settings = Settings::load();
         engine::set_exclusions(settings.exclusions.clone());
+        set_dark(settings.dark);
         let auto = settings.auto_update;
         let app = App {
             mode: Mode::Quick,
@@ -565,11 +577,11 @@ impl App {
     // --- View ----------------------------------------------------------------------------
 
     fn view(&self) -> Element<'_, Message> {
-        let divider = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(rgb(0xD9D9DE).into()), ..Default::default() });
+        let divider = container(space()).width(1).height(Length::Fill).style(|_| container::Style { background: Some(pick(0xD9D9DE, 0x38383C).into()), ..Default::default() });
         let base = container(row![self.sidebar(), divider, self.content()])
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_| container::Style { background: Some(WINDOW_BG.into()), ..Default::default() });
+            .style(|_| container::Style { background: Some(window_bg().into()), ..Default::default() });
         let mut layers = stack![base];
         if let Some(sheet) = &self.sheet {
             let card = match sheet {
@@ -630,7 +642,7 @@ impl App {
 
         let brand = row![
             svg(svg::Handle::from_memory(include_bytes!("../assets/Still.svg").as_slice())).width(40).height(40),
-            column![text("Still").size(16).font(SEMIBOLD).color(LABEL), text("System Care").size(11).color(SECONDARY)],
+            column![text("Still").size(16).font(SEMIBOLD).color(ink()), text("System Care").size(11).color(secondary())],
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -653,8 +665,8 @@ impl App {
         .width(232)
         .height(Length::Fill)
         .style(|_| container::Style {
-            background: Some(rgb(0xECECF0).into()),
-            border: Border { color: rgb(0xD9D9DE), width: 0.0, radius: 0.0.into() },
+            background: Some(pick(0xECECF0, 0x2A2A2D).into()),
+            border: Border { color: pick(0xD9D9DE, 0x38383C), width: 0.0, radius: 0.0.into() },
             ..Default::default()
         })
         .into()
@@ -665,25 +677,25 @@ impl App {
         let version = format!("Version {}", update::CURRENT);
         let body: Element<Message> = match &self.updates {
             Updates::Off => column![
-                text(format!("{version} · Automatic checks off")).size(11).color(TERTIARY),
+                text(format!("{version} · Automatic checks off")).size(11).color(tertiary()),
                 link("Check for Updates", idle.then_some(Message::CheckUpdates)),
             ].spacing(2).into(),
-            Updates::Checking => text(format!("{version} · Checking for updates…")).size(11).color(TERTIARY).into(),
+            Updates::Checking => text(format!("{version} · Checking for updates…")).size(11).color(tertiary()).into(),
             Updates::UpToDate => column![
-                text(format!("{version} · Up to date")).size(11).color(TERTIARY),
+                text(format!("{version} · Up to date")).size(11).color(tertiary()),
                 link("Check for Updates", idle.then_some(Message::CheckUpdates)),
             ].spacing(2).into(),
             Updates::Failed(e) => column![
-                text(format!("{version} · Couldn't check for updates")).size(11).color(TERTIARY),
-                text(e.as_str()).size(10).color(TERTIARY),
+                text(format!("{version} · Couldn't check for updates")).size(11).color(tertiary()),
+                text(e.as_str()).size(10).color(tertiary()),
                 link("Try Again", idle.then_some(Message::CheckUpdates)),
             ].spacing(2).into(),
             Updates::Available(rel) => {
                 let label = if self.busy == Some(Busy::Updating) { "Installing…" } else { "Install & Restart" };
                 return card(
                     column![
-                        row![icon(icons::UPDATE, 13.0, ACCENT), text(format!("Still {} is available", rel.version)).size(12).font(SEMIBOLD).color(LABEL)].spacing(6).align_y(Alignment::Center),
-                        text(if rel.notes.is_empty() { "A newer version is ready to install." } else { rel.notes.lines().next().unwrap_or_default() }).size(11).color(SECONDARY),
+                        row![icon(icons::UPDATE, 13.0, ACCENT), text(format!("Still {} is available", rel.version)).size(12).font(SEMIBOLD).color(ink())].spacing(6).align_y(Alignment::Center),
+                        text(if rel.notes.is_empty() { "A newer version is ready to install." } else { rel.notes.lines().next().unwrap_or_default() }).size(11).color(secondary()),
                         container(push_button(label, Some(ACCENT), idle.then_some(Message::InstallUpdate)).padding([4, 10])).padding(Padding::new(0.0).top(4)),
                     ]
                     .spacing(4)
@@ -699,7 +711,7 @@ impl App {
     fn uninstaller_view(&self) -> Element<'_, Message> {
         let idle = self.busy.is_none();
         let toolbar = mouse_area(
-            container(text("App Uninstaller").size(15).font(SEMIBOLD).color(LABEL)).height(52).width(Length::Fill).padding(Padding::new(0.0).left(28)).align_y(Alignment::Center),
+            container(text("App Uninstaller").size(15).font(SEMIBOLD).color(ink())).height(52).width(Length::Fill).padding(Padding::new(0.0).left(28)).align_y(Alignment::Center),
         )
         .on_press(Message::Drag);
         fn pane<'a>(c: Element<'a, Message>) -> Element<'a, Message> {
@@ -711,13 +723,13 @@ impl App {
             let picked = self.u_pick == Some(i);
             let sub = [a.publisher.as_str(), a.version.as_str()].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" · ");
             apps = apps.push(
-                button(column![text(&a.name).size(13).color(LABEL), text(sub).size(11).color(SECONDARY)].spacing(1).width(Length::Fill))
+                button(column![text(&a.name).size(13).color(ink()), text(sub).size(11).color(secondary())].spacing(1).width(Length::Fill))
                     .padding([6, 10])
                     .width(Length::Fill)
                     .on_press_maybe(idle.then_some(Message::UPick(i)))
                     .style(move |_, st| button::Style {
-                        background: Some(if picked { alpha(ACCENT, 0.16) } else if matches!(st, button::Status::Hovered) { alpha(Color::BLACK, 0.05) } else { Color::TRANSPARENT }.into()),
-                        text_color: LABEL,
+                        background: Some(if picked { alpha(ACCENT, 0.16) } else if matches!(st, button::Status::Hovered) { overlay(0.05) } else { Color::TRANSPARENT }.into()),
+                        text_color: ink(),
                         border: Border { radius: 6.0.into(), ..Default::default() },
                         ..Default::default()
                     }),
@@ -725,7 +737,7 @@ impl App {
         }
         let picked = self.u_pick.is_some();
         let left_col = column![
-            text("Installed apps").size(13).font(SEMIBOLD).color(LABEL),
+            text("Installed apps").size(13).font(SEMIBOLD).color(ink()),
             container(pane(apps.into())).height(Length::Fill),
             row![
                 push_button("Uninstall & Scan", Some(ACCENT), (idle && picked).then_some(Message::URun)).padding([6, 14]),
@@ -740,8 +752,8 @@ impl App {
         for (i, b) in self.u_backups.iter().enumerate() {
             backups = backups.push(
                 row![
-                    text(format!("{} · {} item{}", b.app, b.entries, if b.entries == 1 { "" } else { "s" })).size(12).color(LABEL).width(Length::Fill),
-                    text(&b.created).size(11).color(SECONDARY),
+                    text(format!("{} · {} item{}", b.app, b.entries, if b.entries == 1 { "" } else { "s" })).size(12).color(ink()).width(Length::Fill),
+                    text(&b.created).size(11).color(secondary()),
                     push_button("Restore", None, idle.then_some(Message::URestore(i))).padding([3, 10]),
                 ]
                 .spacing(8)
@@ -749,10 +761,10 @@ impl App {
             );
         }
         if self.u_backups.is_empty() {
-            backups = backups.push(text("No backups yet. Turn on backups in Settings to be able to roll back.").size(12).color(SECONDARY));
+            backups = backups.push(text("No backups yet. Turn on backups in Settings to be able to roll back.").size(12).color(secondary()));
         }
         let right_col = column![
-            text("Backups").size(13).font(SEMIBOLD).color(LABEL),
+            text("Backups").size(13).font(SEMIBOLD).color(ink()),
             container(pane(backups.into())).height(Length::Fill),
         ]
         .spacing(8)
@@ -761,8 +773,8 @@ impl App {
         column![
             toolbar,
             container(row![left_col, right_col].spacing(24)).height(Length::Fill).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
-            column![hrule(), container(text(&self.u_msg).size(12).color(SECONDARY)).padding([12, 28]).width(Length::Fill)
-                .style(|_| container::Style { background: Some(rgb(0xFAFAFB).into()), ..Default::default() })],
+            column![hrule(), container(text(&self.u_msg).size(12).color(secondary())).padding([12, 28]).width(Length::Fill)
+                .style(|_| container::Style { background: Some(pick(0xFAFAFB, 0x252527).into()), ..Default::default() })],
         ]
         .into()
     }
@@ -770,7 +782,7 @@ impl App {
     fn content(&self) -> Element<'_, Message> {
         match self.page { Page::Uninstaller => return self.uninstaller_view(), Page::Dupes => return self.dupes_view(), Page::Startup => return self.startup_view(), Page::Optimize => return self.optimize_view(), Page::Maintain => return self.maintain_view(), Page::Monitor => return self.monitor_view(), Page::Settings => return self.settings_view(), Page::Large => return self.large_view(), Page::History => return self.history_view(), Page::Disk => return self.disk_view(), Page::Cleanup => {} }
         let toolbar = mouse_area(
-            container(text(self.mode.title()).size(15).font(SEMIBOLD).color(LABEL))
+            container(text(self.mode.title()).size(15).font(SEMIBOLD).color(ink()))
                 .height(52)
                 .width(Length::Fill)
                 .padding(Padding::new(0.0).left(28))
@@ -789,15 +801,15 @@ impl App {
         let stats = card(
             column![
                 row![
-                    stat(if cfg!(windows) { "Available on Windows drive" } else { "Available on disk" }, free, LABEL, Some(sub)),
+                    stat(if cfg!(windows) { "Available on Windows drive" } else { "Available on disk" }, free, ink(), Some(sub)),
                     vrule(),
                     stat("Selected size", size_text(selected_bytes), ACCENT, None),
                     vrule(),
-                    stat("Selected items", self.selected().count().to_string(), LABEL, None),
+                    stat("Selected items", self.selected().count().to_string(), ink(), None),
                 ]
                 .spacing(18),
                 progress_bar(0.0..=1.0, used).girth(6).style(|_| progress_bar::Style {
-                    background: rgb(0xE5E5EA).into(),
+                    background: pick(0xE5E5EA, 0x3A3A3F).into(),
                     bar: ACCENT.into(),
                     border: Border { radius: 3.0.into(), ..Default::default() },
                 }),
@@ -815,14 +827,14 @@ impl App {
         }
         let hint = if self.scanned { format!("{} items found. Sizes exclude files Still can't read.", self.items.len()) } else { "Scan first. Nothing is removed until you approve.".into() };
         let header = row![
-            column![text("Cleanup targets").size(13).font(SEMIBOLD).color(LABEL), text(hint).size(11).color(SECONDARY)].spacing(2).width(Length::Fill),
+            column![text("Cleanup targets").size(13).font(SEMIBOLD).color(ink()), text(hint).size(11).color(secondary())].spacing(2).width(Length::Fill),
             links,
         ]
         .align_y(Alignment::End);
 
         let list: Element<Message> = if self.items.is_empty() { self.empty_state() } else { self.item_list() };
 
-        let busy_dot: Element<Message> = if self.busy.is_some() { icon(icons::CLOCK, 14.0, TERTIARY) } else { space().width(0).into() };
+        let busy_dot: Element<Message> = if self.busy.is_some() { icon(icons::CLOCK, 14.0, tertiary()) } else { space().width(0).into() };
         let clean_color = if self.mode == Mode::Full { RED } else { ACCENT };
         let mut actions = row![push_button("Scan", None, self.busy.is_none().then_some(Message::Scan)).padding([6, 18])].spacing(10);
         if self.mode != Mode::ScanOnly {
@@ -831,14 +843,14 @@ impl App {
         }
         let bottom = column![
             hrule(),
-            container(row![busy_dot, text(&self.status).size(12).color(SECONDARY).width(Length::Fill), actions].spacing(8).align_y(Alignment::Center))
+            container(row![busy_dot, text(&self.status).size(12).color(secondary()).width(Length::Fill), actions].spacing(8).align_y(Alignment::Center))
                 .padding([12, 28])
-                .style(|_| container::Style { background: Some(rgb(0xFAFAFB).into()), ..Default::default() }),
+                .style(|_| container::Style { background: Some(pick(0xFAFAFB, 0x252527).into()), ..Default::default() }),
         ];
 
         column![
             toolbar,
-            column![text(self.mode.blurb()).size(13).color(SECONDARY), stats, header].spacing(14).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
+            column![text(self.mode.blurb()).size(13).color(secondary()), stats, header].spacing(14).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
             container(list).height(Length::Fill),
             bottom,
         ]
@@ -854,12 +866,12 @@ impl App {
         center(
             column![
                 container(icon(icons::SEARCH, 26.0, ACCENT)).width(56).height(56).center_x(56).center_y(56).style(|_| container::Style {
-                    background: Some(rgb(0xE6F0FF).into()),
+                    background: Some(pick(0xE6F0FF, 0x1B2F4D).into()),
                     border: Border { radius: 14.0.into(), ..Default::default() },
                     ..Default::default()
                 }),
-                text(title).size(17).font(SEMIBOLD).color(LABEL),
-                text(body).size(13).color(SECONDARY),
+                text(title).size(17).font(SEMIBOLD).color(ink()),
+                text(body).size(13).color(secondary()),
             ]
             .spacing(8)
             .align_x(Alignment::Center),
@@ -879,7 +891,7 @@ impl App {
         let enabled = self.can_select();
         let mut col = column![].spacing(6);
         for (gi, (name, idx)) in groups.into_iter().enumerate() {
-            col = col.push(container(text(name).size(12).font(SEMIBOLD).color(SECONDARY)).padding(Padding::new(0.0).left(4).top(if gi == 0 { 0.0 } else { 12.0 })));
+            col = col.push(container(text(name).size(12).font(SEMIBOLD).color(secondary())).padding(Padding::new(0.0).left(4).top(if gi == 0 { 0.0 } else { 12.0 })));
             let mut rows = column![];
             for (n, i) in idx.into_iter().enumerate() {
                 if n > 0 { rows = rows.push(container(hrule()).padding(Padding::new(0.0).left(44))); }
@@ -894,7 +906,7 @@ impl App {
                 let mut st = scrollable::default(t, s);
                 st.vertical_rail.background = None;
                 st.vertical_rail.border = Border::default();
-                st.vertical_rail.scroller.background = alpha(Color::BLACK, 0.28).into();
+                st.vertical_rail.scroller.background = overlay(0.28).into();
                 st.vertical_rail.scroller.border = Border { radius: 3.0.into(), ..Default::default() };
                 st
             })
@@ -910,8 +922,8 @@ impl App {
             list = list.push(
                 row![
                     checkbox(l.selected).size(16).on_toggle(move |_| Message::UToggle(i)),
-                    text(&l.path).size(12).color(LABEL).width(Length::Fill),
-                    text(size).size(11).color(SECONDARY),
+                    text(&l.path).size(12).color(ink()).width(Length::Fill),
+                    text(size).size(11).color(secondary()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -921,8 +933,8 @@ impl App {
         let n = self.u_left.len();
         let picked = self.u_left.iter().filter(|l| l.selected).count();
         let mut body = column![
-            text(if n == 0 { "No Leftovers Found".to_string() } else { format!("{n} Leftover Item{} from {name}", if n == 1 { "" } else { "s" }) }).size(15).font(SEMIBOLD).color(LABEL),
-            text(if n == 0 { "Nothing was left behind.".to_string() } else if self.settings.backup { "Delete these, or keep them. A backup is saved first, so you can restore later.".to_string() } else { "Delete these, or keep them. Backups are off, so deleted items can't be restored.".to_string() }).size(13).color(SECONDARY),
+            text(if n == 0 { "No Leftovers Found".to_string() } else { format!("{n} Leftover Item{} from {name}", if n == 1 { "" } else { "s" }) }).size(15).font(SEMIBOLD).color(ink()),
+            text(if n == 0 { "Nothing was left behind.".to_string() } else if self.settings.backup { "Delete these, or keep them. A backup is saved first, so you can restore later.".to_string() } else { "Delete these, or keep them. Backups are off, so deleted items can't be restored.".to_string() }).size(13).color(secondary()),
         ]
         .spacing(8);
         if n > 0 {
@@ -941,18 +953,18 @@ impl App {
         let n = self.selected().count();
         let high = self.selected().filter(|i| i.target.risk == Risk::High).count();
         let mut body = column![
-            text(format!("Clean {n} selected item{}?", if n == 1 { "" } else { "s" })).size(15).font(SEMIBOLD).color(LABEL),
-            text("Files are deleted permanently, not moved to the Trash or Recycle Bin. Close other apps first. Files that changed since the scan are checked again.").size(13).color(SECONDARY),
+            text(format!("Clean {n} selected item{}?", if n == 1 { "" } else { "s" })).size(15).font(SEMIBOLD).color(ink()),
+            text("Files are deleted permanently, not moved to the Trash or Recycle Bin. Close other apps first. Files that changed since the scan are checked again.").size(13).color(secondary()),
         ]
         .spacing(8);
         if high > 0 {
             body = body.push(
-                container(text(format!("{high} high-risk item{} selected: apps, personal files or profiles. Back up anything important and pause cloud sync first.", if high == 1 { "" } else { "s" })).size(12).color(rgb(0xB3261E)))
+                container(text(format!("{high} high-risk item{} selected: apps, personal files or profiles. Back up anything important and pause cloud sync first.", if high == 1 { "" } else { "s" })).size(12).color(pick(0xB3261E, 0xFF8A80)))
                     .padding([8, 10])
                     .width(Length::Fill)
-                    .style(|_| container::Style { background: Some(rgb(0xFFEEED).into()), border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }),
+                    .style(|_| container::Style { background: Some(pick(0xFFEEED, 0x3A2220).into()), border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }),
             );
-            body = body.push(text("Type PURGE to confirm.").size(12).color(SECONDARY));
+            body = body.push(text("Type PURGE to confirm.").size(12).color(secondary()));
             body = body.push(text_input("PURGE", &self.purge).on_input(Message::PurgeInput).on_submit(Message::ConfirmClean).padding([6, 8]).size(14));
         }
         let ok = high == 0 || self.purge == "PURGE";
@@ -963,15 +975,15 @@ impl App {
 }
 
 fn report_sheet(r: &Report) -> Element<'_, Message> {
-    let line = |k: &'static str, v: String| row![text(k).size(13).color(SECONDARY).width(Length::Fill), text(v).size(13).color(LABEL)];
+    let line = |k: &'static str, v: String| row![text(k).size(13).color(secondary()).width(Length::Fill), text(v).size(13).color(ink())];
     sheet_card(
         column![
-            row![icon(icons::CHECK, 18.0, rgb(0x34C759)), text("Cleanup Finished").size(15).font(SEMIBOLD).color(LABEL)].spacing(8).align_y(Alignment::Center),
+            row![icon(icons::CHECK, 18.0, rgb(0x34C759)), text("Cleanup Finished").size(15).font(SEMIBOLD).color(ink())].spacing(8).align_y(Alignment::Center),
             line("Space freed", size_text(r.bytes)),
             line("Files deleted", r.removed.to_string()),
             line("Items completed", r.completed.to_string()),
             line("Skipped or failed", r.failed.to_string()),
-            text("Locked files and files in use are left alone. Scan again to see what remains.").size(12).color(TERTIARY),
+            text("Locked files and files in use are left alone. Scan again to see what remains.").size(12).color(tertiary()),
             container(row![push_button("Show Log", None, Some(Message::OpenLog)), push_button("Done", Some(ACCENT), Some(Message::CloseSheet))].spacing(10)).align_right(Length::Fill),
         ]
         .spacing(8)
@@ -991,7 +1003,7 @@ fn icon<'a>(data: &'static [u8], size: f32, color: Color) -> Element<'a, Message
 }
 
 fn section(label: &str) -> Element<'_, Message> {
-    container(text(label).size(11).font(SEMIBOLD).color(TERTIARY)).padding(Padding::new(0.0).left(10).top(14).bottom(4)).into()
+    container(text(label).size(11).font(SEMIBOLD).color(tertiary())).padding(Padding::new(0.0).left(10).top(14).bottom(4)).into()
 }
 
 fn nav_item<'a>(label: &'a str, glyph: &'static [u8], tint: Color, selected: bool, msg: Option<Message>) -> Element<'a, Message> {
@@ -1006,13 +1018,13 @@ fn nav_item<'a>(label: &'a str, glyph: &'static [u8], tint: Color, selected: boo
         .on_press_maybe(msg)
         .style(move |_, status| {
             let bg = match status {
-                _ if selected => Some(rgb(0xDADADF)),
-                button::Status::Pressed => Some(alpha(Color::BLACK, 0.08)),
+                _ if selected => Some(pick(0xDADADF, 0x3C3C40)),
+                button::Status::Pressed => Some(overlay(0.08)),
                 _ => None,
             };
             button::Style {
                 background: bg.map(Into::into),
-                text_color: if status == button::Status::Disabled && !selected { TERTIARY } else { LABEL },
+                text_color: if status == button::Status::Disabled && !selected { tertiary() } else { ink() },
                 border: Border { radius: 6.0.into(), ..Default::default() },
                 ..Default::default()
             }
@@ -1028,7 +1040,7 @@ fn push_button(label: &str, fill: Option<Color>, msg: Option<Message>) -> button
         .style(move |_, status| {
             let (bg, fg, edge) = match fill {
                 Some(c) => (c, WHITE, Color::TRANSPARENT),
-                None => (WHITE, LABEL, rgb(0xD2D2D7)),
+                None => (pick(0xFFFFFF, 0x3A3A3C), ink(), pick(0xD2D2D7, 0x4A4A4E)),
             };
             let bg = match status {
                 button::Status::Pressed => Color { r: bg.r * 0.88, g: bg.g * 0.88, b: bg.b * 0.88, a: 1.0 },
@@ -1059,16 +1071,16 @@ fn link(label: &str, msg: Option<Message>) -> Element<'_, Message> {
 
 fn card(content: Element<'_, Message>) -> container::Container<'_, Message> {
     container(content).width(Length::Fill).style(|_| container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: SEPARATOR, width: 1.0, radius: 10.0.into() },
+        background: Some(surface().into()),
+        border: Border { color: separator(), width: 1.0, radius: 10.0.into() },
         ..Default::default()
     })
 }
 
 fn sheet_card(content: Element<'_, Message>) -> Element<'_, Message> {
     container(content).width(420).padding(22).style(|_| container::Style {
-        background: Some(WHITE.into()),
-        border: Border { color: alpha(Color::BLACK, 0.08), width: 1.0, radius: 12.0.into() },
+        background: Some(surface().into()),
+        border: Border { color: overlay(0.08), width: 1.0, radius: 12.0.into() },
         shadow: Shadow { color: alpha(Color::BLACK, 0.25), offset: Vector::new(0.0, 12.0), blur_radius: 40.0 },
         ..Default::default()
     })
@@ -1076,17 +1088,17 @@ fn sheet_card(content: Element<'_, Message>) -> Element<'_, Message> {
 }
 
 fn stat(label: &str, value: String, color: Color, sub: Option<String>) -> Element<'_, Message> {
-    let mut c = column![text(label).size(11).color(SECONDARY), text(value).size(24).font(SEMIBOLD).color(color)].spacing(2).width(Length::Fill);
-    if let Some(s) = sub { c = c.push(text(s).size(11).color(TERTIARY)); }
+    let mut c = column![text(label).size(11).color(secondary()), text(value).size(24).font(SEMIBOLD).color(color)].spacing(2).width(Length::Fill);
+    if let Some(s) = sub { c = c.push(text(s).size(11).color(tertiary())); }
     c.into()
 }
 
 fn vrule<'a>() -> Element<'a, Message> {
-    container(space()).width(1).height(44).style(|_| container::Style { background: Some(SEPARATOR.into()), ..Default::default() }).into()
+    container(space()).width(1).height(44).style(|_| container::Style { background: Some(separator().into()), ..Default::default() }).into()
 }
 
 fn hrule<'a>() -> Element<'a, Message> {
-    container(space()).height(1).width(Length::Fill).style(|_| container::Style { background: Some(rgb(0xECECF0).into()), ..Default::default() }).into()
+    container(space()).height(1).width(Length::Fill).style(|_| container::Style { background: Some(separator().into()), ..Default::default() }).into()
 }
 
 fn item_row(it: &Item, i: usize, enabled: bool) -> Element<'_, Message> {
@@ -1097,37 +1109,37 @@ fn item_row(it: &Item, i: usize, enabled: bool) -> Element<'_, Message> {
         };
         let a = if disabled { 0.45 } else { 1.0 };
         checkbox::Style {
-            background: alpha(if on { ACCENT } else { WHITE }, a).into(),
+            background: alpha(if on { ACCENT } else { surface() }, a).into(),
             icon_color: WHITE,
-            border: Border { color: alpha(if on { ACCENT } else { rgb(0xC7C7CC) }, a), width: 1.0, radius: 4.0.into() },
+            border: Border { color: alpha(if on { ACCENT } else { pick(0xC7C7CC, 0x5A5A5E) }, a), width: 1.0, radius: 4.0.into() },
             text_color: None,
         }
     });
     if enabled { cb = cb.on_toggle(move |v| Message::Set(i, v)); }
 
-    let mut name = row![text(&it.target.name).size(13).color(LABEL)].spacing(8).align_y(Alignment::Center);
+    let mut name = row![text(&it.target.name).size(13).color(ink())].spacing(8).align_y(Alignment::Center);
     if it.target.risk != Risk::Normal {
         let high = it.target.risk == Risk::High;
         name = name.push(
-            container(text(if high { "High risk" } else { "Review" }).size(10.5).font(SEMIBOLD).color(if high { rgb(0xD70015) } else { rgb(0xB25000) }))
+            container(text(if high { "High risk" } else { "Review" }).size(10.5).font(SEMIBOLD).color(if high { pick(0xD70015, 0xFF6961) } else { pick(0xB25000, 0xFFB454) }))
                 .padding([1, 6])
                 .style(move |_| container::Style {
-                    background: Some(if high { rgb(0xFFE5E3) } else { rgb(0xFFF1DC) }.into()),
+                    background: Some(if high { pick(0xFFE5E3, 0x472624) } else { pick(0xFFF1DC, 0x403019) }.into()),
                     border: Border { radius: 4.0.into(), ..Default::default() },
                     ..Default::default()
                 }),
         );
     }
     let size: Element<Message> = if it.target.kind == engine::Kind::Files {
-        column![text(size_text(it.bytes)).size(13).color(SECONDARY), text(format!("{} file{}", it.count, if it.count == 1 { "" } else { "s" })).size(11).color(TERTIARY)]
+        column![text(size_text(it.bytes)).size(13).color(secondary()), text(format!("{} file{}", it.count, if it.count == 1 { "" } else { "s" })).size(11).color(tertiary())]
             .align_x(Alignment::End)
             .into()
     } else {
-        text("—").size(13).color(SECONDARY).into()
+        text("—").size(13).color(secondary()).into()
     };
     let line = row![
         container(cb).width(20),
-        column![name, text(&it.target.path).size(11).color(TERTIARY).wrapping(text::Wrapping::None)].spacing(2).width(Length::Fill).clip(true),
+        column![name, text(&it.target.path).size(11).color(tertiary()).wrapping(text::Wrapping::None)].spacing(2).width(Length::Fill).clip(true),
         size,
     ]
     .spacing(12)

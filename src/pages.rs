@@ -1,6 +1,6 @@
 //! The newer pages: duplicates, startup items, optimization, maintenance and the live monitor.
 
-use crate::{alpha, card, hrule, icon, icons, link, push_button, rgb, size_text, App, Message, Page, ACCENT, LABEL, RED, SECONDARY, SEMIBOLD, TERTIARY};
+use crate::{alpha, card, hrule, icon, icons, link, push_button, rgb, size_text, App, Message, Page, ACCENT, RED, SEMIBOLD, ink, overlay, pick, secondary, tertiary};
 use crate::{dupes, engine, maintain, monitor, startup, storage, tweaks};
 use iced::widget::{button, checkbox, column, container, mouse_area, progress_bar, row, scrollable, space, text, text_input, toggler};
 use iced::{Alignment, Border, Color, Element, Length, Padding, Task};
@@ -194,6 +194,7 @@ impl App {
             }
             Message::MDone(r) => { self.busy = None; self.m_msg = r.unwrap_or_else(|e| e); }
             // ---- settings ----
+            Message::SetDark(on) => { crate::set_dark(on); self.settings.dark = on; self.settings.save(); }
             Message::SetLogin(on) => match crate::sys::set_launch_at_login(on) { Ok(()) => self.login = on, Err(e) => self.set_msg = e },
             Message::SetExplain(on) => { self.settings.ai_explain = on; self.settings.save(); }
             Message::ExclInput(s) => self.excl_input = s,
@@ -237,13 +238,13 @@ impl App {
 
     fn shell<'a>(&'a self, title: impl Into<String>, actions: Element<'a, Message>, body: Element<'a, Message>, status: &'a str) -> Element<'a, Message> {
         let toolbar = mouse_area(
-            container(row![text(title.into()).size(15).font(SEMIBOLD).color(LABEL).width(Length::Fill), actions].align_y(Alignment::Center).spacing(8))
+            container(row![text(title.into()).size(15).font(SEMIBOLD).color(ink()).width(Length::Fill), actions].align_y(Alignment::Center).spacing(8))
                 .height(52).width(Length::Fill).padding(Padding::new(0.0).left(28).right(28)).align_y(Alignment::Center),
         ).on_press(Message::Drag);
         column![
             toolbar,
             container(body).height(Length::Fill).padding(Padding::new(0.0).left(28).right(28).bottom(8)),
-            column![hrule(), container(text(status).size(12).color(SECONDARY)).padding([12, 28]).width(Length::Fill).style(|_| container::Style { background: Some(rgb(0xFAFAFB).into()), ..Default::default() })],
+            column![hrule(), container(text(status).size(12).color(secondary())).padding([12, 28]).width(Length::Fill).style(|_| container::Style { background: Some(pick(0xFAFAFB, 0x252527).into()), ..Default::default() })],
         ].into()
     }
 
@@ -254,9 +255,9 @@ impl App {
     fn tabs<'a>(labels: Vec<(String, bool, Message)>) -> Element<'a, Message> {
         let mut r = row![].spacing(6);
         for (label, on, msg) in labels {
-            r = r.push(button(text(label).size(12).color(if on { Color::WHITE } else { LABEL })).padding([4, 12]).on_press(msg).style(move |_, st| button::Style {
-                background: Some(if on { ACCENT } else if matches!(st, button::Status::Hovered) { alpha(Color::BLACK, 0.08) } else { alpha(Color::BLACK, 0.04) }.into()),
-                text_color: LABEL, border: Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() }));
+            r = r.push(button(text(label).size(12).color(if on { Color::WHITE } else { ink() })).padding([4, 12]).on_press(msg).style(move |_, st| button::Style {
+                background: Some(if on { ACCENT } else if matches!(st, button::Status::Hovered) { overlay(0.08) } else { overlay(0.04) }.into()),
+                text_color: ink(), border: Border { radius: 12.0.into(), ..Default::default() }, ..Default::default() }));
         }
         r.into()
     }
@@ -276,9 +277,9 @@ impl App {
     }
 
     fn item_row<'a>(title: String, desc: String, tags: Vec<Element<'a, Message>>, trailing: Element<'a, Message>) -> Element<'a, Message> {
-        let mut head = row![text(title).size(13).color(LABEL)].spacing(6).align_y(Alignment::Center);
+        let mut head = row![text(title).size(13).color(ink())].spacing(6).align_y(Alignment::Center);
         for t in tags { head = head.push(t) }
-        row![column![head, text(desc).size(11).color(SECONDARY)].spacing(2).width(Length::Fill), trailing].spacing(12).align_y(Alignment::Center).into()
+        row![column![head, text(desc).size(11).color(secondary())].spacing(2).width(Length::Fill), trailing].spacing(12).align_y(Alignment::Center).into()
     }
 
     pub fn dupes_view(&self) -> Element<'_, Message> {
@@ -293,13 +294,13 @@ impl App {
         ].spacing(8);
         let mut rows: Vec<Element<Message>> = Vec::new();
         for (gi, g) in self.d_groups.iter().enumerate().take(300) {
-            rows.push(text(format!("{} identical copies · {} each", g.files.len(), size_text(g.size))).size(12).font(SEMIBOLD).color(LABEL).into());
+            rows.push(text(format!("{} identical copies · {} each", g.files.len(), size_text(g.size))).size(12).font(SEMIBOLD).color(ink()).into());
             for (fi, f) in g.files.iter().enumerate() {
-                rows.push(row![checkbox(g.mark[fi]).size(16).on_toggle(move |_| Message::DMark(gi, fi)), text(f.to_string_lossy().into_owned()).size(12).color(SECONDARY).width(Length::Fill)].spacing(8).align_y(Alignment::Center).into());
+                rows.push(row![checkbox(g.mark[fi]).size(16).on_toggle(move |_| Message::DMark(gi, fi)), text(f.to_string_lossy().into_owned()).size(12).color(secondary()).width(Length::Fill)].spacing(8).align_y(Alignment::Center).into());
             }
         }
         let body: Element<Message> = if rows.is_empty() {
-            container(text(if self.d_scanned { "No duplicates found." } else { "Scan to find identical files. Nothing is deleted until you choose." }).size(13).color(TERTIARY)).center(Length::Fill).into()
+            container(text(if self.d_scanned { "No duplicates found." } else { "Scan to find identical files. Nothing is deleted until you choose." }).size(13).color(tertiary())).center(Length::Fill).into()
         } else { Self::list_card(rows) };
         let acts: Element<Message> = actions.into();
         let status = if self.d_msg.is_empty() { "Manual: tick files yourself. Select All keeps one copy per set. Smart Recommendation lets the local AI choose." } else { self.d_msg.as_str() };
@@ -308,9 +309,9 @@ impl App {
 
     pub fn history_view(&self) -> Element<'_, Message> {
         let rows: Vec<Element<Message>> = self.h_logs.iter().map(|(label, path, size)| {
-            Self::item_row(label.clone(), path.to_string_lossy().into_owned(), vec![], row![text(size_text(*size)).size(12).color(SECONDARY), link("Open", Some(Message::HOpen(path.clone())))].spacing(12).align_y(Alignment::Center).into())
+            Self::item_row(label.clone(), path.to_string_lossy().into_owned(), vec![], row![text(size_text(*size)).size(12).color(secondary()), link("Open", Some(Message::HOpen(path.clone())))].spacing(12).align_y(Alignment::Center).into())
         }).collect();
-        let body: Element<Message> = if rows.is_empty() { container(text("Nothing has been cleaned yet.").size(13).color(TERTIARY)).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let body: Element<Message> = if rows.is_empty() { container(text("Nothing has been cleaned yet.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
         self.shell("Operation History", space().into(), body, "Every cleanup writes a log, and every deletion with backups on keeps a copy.")
     }
 
@@ -325,13 +326,13 @@ impl App {
         let rows: Vec<Element<Message>> = self.l_files.iter().enumerate().map(|(i, f)| {
             row![
                 checkbox(f.selected).size(16).on_toggle(move |_| Message::LToggle(i)),
-                column![text(f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(13).color(LABEL), text(f.path.to_string_lossy().into_owned()).size(11).color(SECONDARY)].spacing(1).width(Length::Fill),
-                text(format!("{} d", f.days_old)).size(11).color(TERTIARY),
-                text(size_text(f.bytes)).size(12).color(LABEL),
+                column![text(f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).size(13).color(ink()), text(f.path.to_string_lossy().into_owned()).size(11).color(secondary())].spacing(1).width(Length::Fill),
+                text(format!("{} d", f.days_old)).size(11).color(tertiary()),
+                text(size_text(f.bytes)).size(12).color(ink()),
                 link("Show", Some(Message::LShow(i))),
             ].spacing(10).align_y(Alignment::Center).into()
         }).collect();
-        let body: Element<Message> = if rows.is_empty() { container(text(if self.l_scanned { "No files over 100 MB." } else { "Scan to find the biggest files in your folders." }).size(13).color(TERTIARY)).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let body: Element<Message> = if rows.is_empty() { container(text(if self.l_scanned { "No files over 100 MB." } else { "Scan to find the biggest files in your folders." }).size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
         let status = if self.l_msg.is_empty() { "Files are deleted permanently. Nothing is removed until you confirm." } else { self.l_msg.as_str() };
         self.shell("Large Files", acts.into(), body, status)
     }
@@ -340,8 +341,8 @@ impl App {
         let marked: Vec<u64> = self.d_groups.iter().flat_map(|g| g.mark.iter().map(move |m| if *m { g.size } else { 0 })).filter(|s| *s > 0).collect();
         let n = marked.len();
         crate::sheet_card(column![
-            text(format!("Delete {n} duplicate file{} ({})?", if n == 1 { "" } else { "s" }, size_text(marked.iter().sum()))).size(15).font(SEMIBOLD).color(LABEL),
-            text(if self.settings.backup { "One copy of each file is always kept. The deleted copies are backed up first, so you can restore them from Backups." } else { "One copy of each file is always kept, but backups are off: deleted copies are gone for good." }).size(13).color(SECONDARY),
+            text(format!("Delete {n} duplicate file{} ({})?", if n == 1 { "" } else { "s" }, size_text(marked.iter().sum()))).size(15).font(SEMIBOLD).color(ink()),
+            text(if self.settings.backup { "One copy of each file is always kept. The deleted copies are backed up first, so you can restore them from Backups." } else { "One copy of each file is always kept, but backups are off: deleted copies are gone for good." }).size(13).color(secondary()),
             container(row![push_button("Cancel", None, Some(Message::CloseSheet)), push_button("Delete", Some(RED), Some(Message::DDelete))].spacing(10)).align_right(Length::Fill),
         ].spacing(8).into())
     }
@@ -350,8 +351,8 @@ impl App {
         let n = self.l_files.iter().filter(|f| f.selected).count();
         let size: u64 = self.l_files.iter().filter(|f| f.selected).map(|f| f.bytes).sum();
         crate::sheet_card(column![
-            text(format!("Delete {n} file{} ({})?", if n == 1 { "" } else { "s" }, size_text(size))).size(15).font(SEMIBOLD).color(LABEL),
-            text("These files are deleted permanently, not moved to the Recycle Bin. Large files are not backed up.").size(13).color(SECONDARY),
+            text(format!("Delete {n} file{} ({})?", if n == 1 { "" } else { "s" }, size_text(size))).size(15).font(SEMIBOLD).color(ink()),
+            text("These files are deleted permanently, not moved to the Recycle Bin. Large files are not backed up.").size(13).color(secondary()),
             container(row![push_button("Cancel", None, Some(Message::CloseSheet)), push_button("Delete Permanently", Some(RED), Some(Message::LDelete))].spacing(10)).align_right(Length::Fill),
         ].spacing(8).into())
     }
@@ -365,12 +366,12 @@ impl App {
             let name = if e.is_dir { format!("{}  ›", e.name) } else { e.name.clone() };
             let open: Element<Message> = if e.is_dir { link("Open", idle.then(|| Message::KLoad(e.path.clone()))) } else { link("Show", Some(Message::KShow(e.path.parent().map(|p| p.to_path_buf()).unwrap_or_default()))) };
             row![
-                column![text(name).size(13).color(LABEL), progress_bar(0.0..=1.0, e.bytes as f32 / max).girth(4).style(|_| progress_bar::Style { background: rgb(0xE5E5EA).into(), bar: ACCENT.into(), border: Border { radius: 2.0.into(), ..Default::default() } })].spacing(4).width(Length::Fill),
-                text(size_text(e.bytes)).size(12).color(LABEL),
+                column![text(name).size(13).color(ink()), progress_bar(0.0..=1.0, e.bytes as f32 / max).girth(4).style(|_| progress_bar::Style { background: pick(0xE5E5EA, 0x3A3A3F).into(), bar: ACCENT.into(), border: Border { radius: 2.0.into(), ..Default::default() } })].spacing(4).width(Length::Fill),
+                text(size_text(e.bytes)).size(12).color(ink()),
                 open,
             ].spacing(12).align_y(Alignment::Center).into()
         }).collect();
-        let body: Element<Message> = if rows.is_empty() { container(text("Nothing here.").size(13).color(TERTIARY)).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let body: Element<Message> = if rows.is_empty() { container(text("Nothing here.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
         let title = format!("Disk Space  ·  {}", self.k_path.display());
         self.shell(title, acts.into(), body, if self.k_msg.is_empty() { "Pick a folder to see what is using the space." } else { self.k_msg.as_str() })
     }
@@ -379,12 +380,12 @@ impl App {
         let idle = self.busy.is_none();
         let acts = push_button("Smart Recommendation", Some(rgb(0x5856D6)), (idle && !self.s_list.is_empty()).then_some(Message::SSmart)).padding([5, 14]);
         let rows: Vec<Element<Message>> = self.s_list.iter().enumerate().map(|(i, e)| {
-            let mut tags = vec![Self::pill(e.kind, SECONDARY)];
+            let mut tags = vec![Self::pill(e.kind, secondary())];
             if e.optional && e.enabled { tags.push(Self::pill("Usually safe to turn off", rgb(0xFF9500))); }
             let sw: Element<Message> = toggler(e.enabled).on_toggle(move |on| Message::SToggle(i, on)).into();
             Self::item_row(e.name.clone(), e.command.chars().take(110).collect(), tags, self.with_explain(sw, &e.name, &format!("{} startup item: {}", e.kind, e.command)))
         }).collect();
-        let body = if rows.is_empty() { container(text("No startup items found.").size(13).color(TERTIARY)).center(Length::Fill).into() } else { Self::list_card(rows) };
+        let body = if rows.is_empty() { container(text("No startup items found.").size(13).color(tertiary())).center(Length::Fill).into() } else { Self::list_card(rows) };
         let status = if self.s_msg.is_empty() { "Switches only stop an app from starting with Windows. Nothing is uninstalled." } else { self.s_msg.as_str() };
         self.shell("Startup Items", acts.into(), body, status)
     }
@@ -422,10 +423,10 @@ impl App {
             rows.push(Self::item_row(it.title.clone(), it.desc.clone(), tags, trailing));
         }
         let profile: Element<Message> = if self.m_profile.os.is_empty() { text("").into() } else {
-            container(text(self.m_profile.summary()).size(12).color(SECONDARY)).padding(Padding::new(0.0).bottom(8)).into()
+            container(text(self.m_profile.summary()).size(12).color(secondary())).padding(Padding::new(0.0).bottom(8)).into()
         };
-        let body: Element<Message> = if self.m_loading { container(text("Looking at this PC…").size(13).color(TERTIARY)).center(Length::Fill).into() }
-            else if rows.is_empty() { container(text("Nothing here right now.").size(13).color(TERTIARY)).center(Length::Fill).into() }
+        let body: Element<Message> = if self.m_loading { container(text("Looking at this PC…").size(13).color(tertiary())).center(Length::Fill).into() }
+            else if rows.is_empty() { container(text("Nothing here right now.").size(13).color(tertiary())).center(Length::Fill).into() }
             else { Self::list_card(rows) };
         self.shell("System Maintenance", space().into(), column![profile, tabs, space().height(10), body].into(), &self.m_msg)
     }
@@ -434,46 +435,46 @@ impl App {
         let s = &self.snap;
         let bar = |v: f32| -> Element<Message> {
             let hot = v > 85.0;
-            progress_bar(0.0..=100.0, v).girth(6).style(move |_| progress_bar::Style { background: rgb(0xE5E5EA).into(), bar: if hot { RED } else { ACCENT }.into(), border: Border { radius: 3.0.into(), ..Default::default() } }).into()
+            progress_bar(0.0..=100.0, v).girth(6).style(move |_| progress_bar::Style { background: pick(0xE5E5EA, 0x3A3A3F).into(), bar: if hot { RED } else { ACCENT }.into(), border: Border { radius: 3.0.into(), ..Default::default() } }).into()
         };
         let block = |title: String, big: String, sub: String, v: f32| -> Element<Message> {
             card(column![
-                row![text(title).size(12).color(SECONDARY).width(Length::Fill), text(sub).size(11).color(TERTIARY)],
-                text(big).size(24).font(SEMIBOLD).color(LABEL),
+                row![text(title).size(12).color(secondary()).width(Length::Fill), text(sub).size(11).color(tertiary())],
+                text(big).size(24).font(SEMIBOLD).color(ink()),
                 bar(v),
             ].spacing(6).into()).padding([12, 16]).width(Length::Fill).into()
         };
         let mem_pct = if s.mem_total > 0 { s.mem_used as f32 / s.mem_total as f32 * 100.0 } else { 0.0 };
         let mut top = row![
-            block("Processor".into(), format!("{:.0}%", s.cpu), s.cpu_name.chars().take(34).collect(), s.cpu),
+            block("Processor".into(), format!("{:.0}%", s.cpu), s.cpu_name.split_whitespace().take_while(|w| !w.contains("-Core") && *w != "Processor").collect::<Vec<_>>().join(" ").chars().take(26).collect(), s.cpu),
             block("Memory".into(), format!("{:.0}%", mem_pct), format!("{} of {}", size_text(s.mem_used), size_text(s.mem_total)), mem_pct),
         ].spacing(12);
         if let Some(g) = &s.gpu {
             let mp = if g.mem_total > 0 { g.mem_used as f32 / g.mem_total as f32 * 100.0 } else { 0.0 };
             top = top.push(block("Graphics".into(), format!("{:.0}%", g.util), format!("{:.0}°C · {} of {} VRAM", g.temp, size_text(g.mem_used), size_text(g.mem_total)), g.util.max(mp * 0.0)));
         }
-        let mut temps = column![text("Temperatures").size(13).font(SEMIBOLD).color(LABEL)].spacing(4);
+        let mut temps = column![text("Temperatures").size(13).font(SEMIBOLD).color(ink())].spacing(4);
         let mut any = false;
-        if let Some(g) = &s.gpu { temps = temps.push(row![text(g.name.clone()).size(12).color(SECONDARY).width(Length::Fill), text(format!("{:.0}°C", g.temp)).size(12).color(LABEL)]); any = true; }
-        for (l, t) in &s.temps { temps = temps.push(row![text(l.clone()).size(12).color(SECONDARY).width(Length::Fill), text(format!("{t:.0}°C")).size(12).color(LABEL)]); any = true; }
-        if !any { temps = temps.push(text("No temperature sensor is readable. Windows only exposes CPU temperature to Administrator on supported hardware; NVIDIA GPUs report it automatically.").size(12).color(TERTIARY)); }
-        let mut disks = column![text("Drives").size(13).font(SEMIBOLD).color(LABEL)].spacing(8);
+        if let Some(g) = &s.gpu { temps = temps.push(row![text(g.name.clone()).size(12).color(secondary()).width(Length::Fill), text(format!("{:.0}°C", g.temp)).size(12).color(ink())]); any = true; }
+        for (l, t) in &s.temps { temps = temps.push(row![text(l.clone()).size(12).color(secondary()).width(Length::Fill), text(format!("{t:.0}°C")).size(12).color(ink())]); any = true; }
+        if !any { temps = temps.push(text("No temperature sensor is readable. Windows only exposes CPU temperature to Administrator on supported hardware; NVIDIA GPUs report it automatically.").size(12).color(tertiary())); }
+        let mut disks = column![text("Drives").size(13).font(SEMIBOLD).color(ink())].spacing(8);
         for (m, used, total) in &s.disks {
             let p = *used as f32 / *total as f32 * 100.0;
-            disks = disks.push(column![row![text(m.clone()).size(12).color(SECONDARY).width(Length::Fill), text(format!("{} of {}", size_text(*used), size_text(*total))).size(11).color(TERTIARY)], bar(p)].spacing(4));
+            disks = disks.push(column![row![text(m.clone()).size(12).color(secondary()).width(Length::Fill), text(format!("{} of {}", size_text(*used), size_text(*total))).size(11).color(tertiary())], bar(p)].spacing(4));
         }
         let net = card(column![
-            text("Network").size(13).font(SEMIBOLD).color(LABEL),
-            row![text("Download").size(12).color(SECONDARY).width(Length::Fill), text(format!("{}/s", size_text(s.net_down))).size(12).color(LABEL)],
-            row![text("Upload").size(12).color(SECONDARY).width(Length::Fill), text(format!("{}/s", size_text(s.net_up))).size(12).color(LABEL)],
-            row![text("Up for").size(12).color(SECONDARY).width(Length::Fill), text(format!("{}h {}m", s.uptime / 3600, s.uptime % 3600 / 60)).size(12).color(LABEL)],
+            text("Network").size(13).font(SEMIBOLD).color(ink()),
+            row![text("Download").size(12).color(secondary()).width(Length::Fill), text(format!("{}/s", size_text(s.net_down))).size(12).color(ink())],
+            row![text("Upload").size(12).color(secondary()).width(Length::Fill), text(format!("{}/s", size_text(s.net_up))).size(12).color(ink())],
+            row![text("Up for").size(12).color(secondary()).width(Length::Fill), text(format!("{}h {}m", s.uptime / 3600, s.uptime % 3600 / 60)).size(12).color(ink())],
         ].spacing(4).into()).padding([12, 16]).width(Length::Fill);
         let mut cores = row![].spacing(3).align_y(Alignment::End);
         for c in &s.cores {
             let h = 4.0 + 40.0 * (c / 100.0).clamp(0.0, 1.0);
             cores = cores.push(container(space().width(8).height(h)).style(move |_| container::Style { background: Some(if *c > 85.0 { RED } else { ACCENT }.into()), border: Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() }));
         }
-        let cores_card = card(column![text(format!("Cores ({})", s.cores.len())).size(13).font(SEMIBOLD).color(LABEL), cores].spacing(8).into()).padding([12, 16]).width(Length::Fill);
+        let cores_card = card(column![text(format!("Cores ({})", s.cores.len())).size(13).font(SEMIBOLD).color(ink()), cores].spacing(8).into()).padding([12, 16]).width(Length::Fill);
         let body = scrollable(column![top, cores_card, row![card(temps.into()).padding([12, 16]).width(Length::Fill), net].spacing(12), card(disks.into()).padding([12, 16]).width(Length::Fill)].spacing(12).padding(Padding::new(0.0).right(10))).height(Length::Fill);
         self.shell("Monitor", space().into(), body.into(), "Updates every second while this page is open.")
     }
@@ -483,7 +484,7 @@ impl App {
     }
 
     fn group<'a>(name: &'static str, rows: Vec<Element<'a, Message>>) -> Element<'a, Message> {
-        column![text(name).size(12).font(SEMIBOLD).color(SECONDARY), Self::plain_card(rows)].spacing(6).into()
+        column![text(name).size(12).font(SEMIBOLD).color(secondary()), Self::plain_card(rows)].spacing(6).into()
     }
 
     fn sw<'a>(on: bool, f: fn(bool) -> Message) -> Element<'a, Message> { toggler(on).on_toggle(f).into() }
@@ -494,6 +495,7 @@ impl App {
         let group = Self::group;
         let sw = Self::sw;
         let general = group("General", vec![
+            Self::item_row("Dark mode".into(), "Use the dark appearance. Turn off for light.".into(), vec![], sw(st.dark, Message::SetDark)),
             Self::item_row("Launch at login".into(), "Start Still automatically when you sign in.".into(), vec![], sw(self.login, Message::SetLogin)),
             Self::item_row("Back up before deleting".into(), "Save leftovers and duplicates first so you can roll back from Backups.".into(), vec![], sw(st.backup, Message::SetBackup)),
             Self::item_row("Check for updates automatically".into(), "Look for a new version of Still each time it opens.".into(), vec![], sw(st.auto_update, Message::SetAutoUpdate)),
@@ -507,7 +509,7 @@ impl App {
             push_button("Add", Some(ACCENT), (!self.excl_input.trim().is_empty()).then_some(Message::ExclAdd)).padding([4, 14]),
         ].spacing(8).align_y(Alignment::Center).into()];
         for (i, r) in st.exclusions.iter().enumerate() {
-            scan_rows.push(row![text(r.clone()).size(12).color(LABEL).width(Length::Fill), link("Remove", Some(Message::ExclRemove(i)))].align_y(Alignment::Center).into());
+            scan_rows.push(row![text(r.clone()).size(12).color(ink()).width(Length::Fill), link("Remove", Some(Message::ExclRemove(i)))].align_y(Alignment::Center).into());
         }
         let scanning = group("Scan exclusions", scan_rows);
         let support = group("Support", vec![
@@ -540,7 +542,7 @@ impl App {
         let idle = self.busy.is_none();
         let status = if self.ai_ready { "Ready. Smart recommendations use Qwen 2.5 (0.5B) on this PC.".to_string() } else if self.ai_msg.is_empty() { "Not set up. One click installs Ollama and a small (~400 MB) model; until then built-in rules are used.".to_string() } else { self.ai_msg.clone() };
         row![
-            column![text("Smart recommendations (local AI)").size(13).color(LABEL), text(status).size(11).color(SECONDARY)].spacing(2).width(Length::Fill),
+            column![text("Smart recommendations (local AI)").size(13).color(ink()), text(status).size(11).color(secondary())].spacing(2).width(Length::Fill),
             if self.ai_ready { Element::from(icon(icons::CHECK, 16.0, rgb(0x34C759))) } else { push_button("Set Up", Some(ACCENT), idle.then_some(Message::AiSetup)).padding([4, 12]).into() },
         ].spacing(12).align_y(Alignment::Center).into()
     }
