@@ -64,6 +64,7 @@ fn main() -> iced::Result {
     let mut win = window::Settings {
         size: Size::new(1080.0, 720.0),
         min_size: Some(Size::new(860.0, 600.0)),
+        position: window::Position::Centered,
         decorations: NATIVE_LIGHTS,
         exit_on_close_request: false,
         icon: window::icon::from_file_data(include_bytes!("../assets/Still.png"), None).ok(),
