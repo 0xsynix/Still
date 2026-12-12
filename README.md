@@ -1,4 +1,8 @@
-# Still
+<p align="center">
+  <img src="assets/Still.png" alt="Still" width="128" height="128">
+</p>
+
+<h1 align="center">Still</h1>
 
 A fast, careful disk cleanup app for Windows, macOS (Apple Silicon and Intel) and Linux.
 Native Rust with an [iced](https://iced.rs) interface styled after macOS.
