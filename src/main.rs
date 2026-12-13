@@ -708,11 +708,17 @@ impl App {
             mouse_area(space().width(Length::Fill).height(40)).on_press(Message::Drag).into()
         };
         let content_drag = mouse_area(space().width(Length::Fill).height(40)).on_press(Message::Drag);
-        let controls = row![
-            caption_button("—", Message::Minimize, false),
-            caption_button("□", Message::ToggleMaximize, false),
-            caption_button("×", Message::Close, true),
-        ].spacing(0);
+        let controls: Element<Message> = if mac_style {
+            space().width(0).into()
+        } else {
+            row![
+                caption_button("—", Message::Minimize, false),
+                caption_button("□", Message::ToggleMaximize, false),
+                caption_button("×", Message::Close, true),
+            ]
+            .spacing(0)
+            .into()
+        };
         container(row![
             container(sidebar_drag).width(232).height(40)
                 .style(|_| container::Style { background: Some(pick(0xECECF0, 0x2A2A2D).into()), ..Default::default() }),

@@ -1,3 +1,7 @@
+## Still 1.0.3
+- Build version code: 4.
+- Make the macOS-style traffic lights and standard minimize, maximize and close controls mutually exclusive. Turning on macOS-style controls hides the standard controls; turning it off restores them.
+
 ## Still 1.0.2
 - Version code: 3.
 - Continues the cross-platform cleanup, storage history, Ollama model management, app removal, and reversible startup controls introduced in Still's Rust app.

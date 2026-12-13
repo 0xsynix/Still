@@ -1,0 +1,1 @@
+Still 1.0.3 (build 4) makes the title bar control styles mutually exclusive: enabling macOS-style traffic lights hides the standard minimize, maximize, and close controls, and disabling the setting restores them.

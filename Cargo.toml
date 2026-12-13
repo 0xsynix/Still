@@ -1,11 +1,11 @@
 [package]
 name = "still"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 description = "Still - System Care"
 
 [package.metadata.still]
-build-version-code = 3
+build-version-code = 4
 
 [[bin]]
 name = "Still"
