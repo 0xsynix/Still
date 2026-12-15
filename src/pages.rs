@@ -598,8 +598,20 @@ impl App {
             let h = 4.0 + 40.0 * (c / 100.0).clamp(0.0, 1.0);
             cores = cores.push(container(space().width(8).height(h)).style(move |_| container::Style { background: Some(if *c > 85.0 { RED } else { ACCENT }.into()), border: Border { radius: 2.0.into(), ..Default::default() }, ..Default::default() }));
         }
+        // Fixed height (the tallest a bar can be), bars grow from the bottom: otherwise the card
+        // resizes with the busiest core every second and the cards below it jump.
+        let cores = container(cores).height(44).align_y(Alignment::End);
         let cores_card = card(column![text(format!("Cores ({})", s.cores.len())).size(13).font(SEMIBOLD).color(ink()), cores].spacing(8).into()).padding([12, 16]).width(Length::Fill);
-        let body = scrollable(column![top, cores_card, row![card(temps.into()).padding([12, 16]).width(Length::Fill), net].spacing(12), card(disks.into()).padding([12, 16]).width(Length::Fill)].spacing(12).padding(Padding::new(0.0).right(10))).height(Length::Fill);
+        // Temperatures and Network share a row at one fixed height, that of the taller card. Both are
+        // full-width, so a Fill height cannot borrow the other's: count lines instead. A title is
+        // 13 px text and a row 12 px (line height 1.3×), 4 px apart, inside 12 px padding.
+        // Network has 3 rows; the "no sensor" note wraps to about 3 rows.
+        let temp_rows = if any { usize::from(s.gpu.is_some()) + s.temps.len() } else { 3 };
+        let rows = temp_rows.max(3) as f32;
+        let pair_height = 24.0 + 13.0 * 1.3 + rows * (12.0 * 1.3 + 4.0) + 1.0;
+        let temps_card = card(temps.into()).padding([12, 16]).width(Length::Fill).height(pair_height);
+        let net = net.height(pair_height);
+        let body = scrollable(column![top, cores_card, row![temps_card, net].spacing(12), card(disks.into()).padding([12, 16]).width(Length::Fill)].spacing(12).padding(Padding::new(0.0).right(10))).height(Length::Fill);
         self.shell("Monitor", space().into(), body.into(), "Updates every second while this page is open.")
     }
 
