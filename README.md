@@ -48,7 +48,7 @@ See [cross-platform feature map](FEATURE_PARITY.md) for supported platforms and 
 
 Still checks this repository's latest GitHub Release on start and offers **Install & Restart**
 when a newer version has an asset for your platform (`Still.exe`, `Still-macos-arm64`,
-`Still-macos-x64`, `Still-linux-x64`).
+`Still-macos-x64`, `Still-linux-x64`, `Still-linux-arm64`).
 
 To publish: bump `version` and `[package.metadata.still].build-version-code` in `Cargo.toml`, update `RELEASE_NOTES.md` and `.github/release-notes-vX.Y.Z.md`, commit, then tag and push:
 

@@ -26,7 +26,7 @@ const KNOWN: &[(&str, &str, bool)] = &[
     ("telegram", "Chat app", true), ("whatsapp", "Chat app", true), ("adobe", "Adobe helper", true), ("creative cloud", "Adobe helper", true),
     ("acrobat", "Adobe helper", true), ("dropbox", "Cloud sync", true), ("googledrivesync", "Cloud sync", false), ("onedrive", "Cloud sync", false),
     ("update", "Updater", true), ("updater", "Updater", true), ("helper", "Helper", true), ("brave", "Browser helper", true),
-    ("chrome", "Browser helper", true), ("edge", "Browser helper", true), ("firefox", "Browser helper", true), ("java", "Java updater", true),
+    ("chrome", "Browser helper", true), ("msedge", "Browser helper", true), ("microsoftedge", "Browser helper", true), ("microsoft edge", "Browser helper", true), ("firefox", "Browser helper", true), ("java", "Java updater", true),
     ("nvidia", "Graphics driver tool", false), ("realtek", "Audio driver", false), ("security", "Security software", false),
     ("defender", "Security software", false), ("antivirus", "Security software", false), ("logitech", "Peripheral software", false),
     ("razer", "Peripheral software", true), ("corsair", "Peripheral software", true), ("itunes", "Media helper", true), ("ollama", "AI tool", true),
@@ -34,7 +34,12 @@ const KNOWN: &[(&str, &str, bool)] = &[
 
 fn recognize(name: &str, command: &str) -> (&'static str, bool) {
     let hay = format!("{name} {command}").to_lowercase();
-    KNOWN.iter().find(|(k, _, _)| hay.contains(k)).map(|(_, kind, opt)| (*kind, *opt)).unwrap_or(("Unrecognized", false))
+    let mut hits = KNOWN.iter().filter(|(k, _, _)| hay.contains(k));
+    // An essential match (driver, security, sync) wins over generic words such as "update" or
+    // "helper", so "NVIDIA Updater" is never offered as something to switch off.
+    let first = hits.next();
+    first.into_iter().chain(hits).find(|(_, _, optional)| !optional).or(first)
+        .map(|(_, kind, opt)| (*kind, *opt)).unwrap_or(("Unrecognized", false))
 }
 
 /// "Smart recommendation": names of enabled items to turn off. The local model decides when
@@ -202,5 +207,15 @@ mod tests {
         assert!(super::recognize("Spotify", "").1);
         assert!(!super::recognize("SecurityHealth", "").1);
         assert_eq!(super::recognize("Mystery", "x.exe").0, "Unrecognized");
+    }
+
+    #[test]
+    fn essential_matches_beat_generic_words() {
+        assert_eq!(super::recognize("NVIDIA Updater", ""), ("Graphics driver tool", false));
+        assert_eq!(super::recognize("Antivirus Helper", ""), ("Security software", false));
+        assert_eq!(super::recognize("Logitech Update", ""), ("Peripheral software", false));
+        assert_eq!(super::recognize("SomeApp Updater", ""), ("Updater", true));
+        assert_eq!(super::recognize("MicrosoftEdgeAutoLaunch_ABC", "msedge.exe --no-startup-window"), ("Browser helper", true));
+        assert_eq!(super::recognize("KnowledgeBase", "kb.exe").0, "Unrecognized");
     }
 }

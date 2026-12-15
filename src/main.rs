@@ -574,6 +574,8 @@ impl App {
             }
             Message::PurgeInput(s) => self.purge = s,
             Message::ConfirmClean => {
+                // Only from an open confirm sheet: a second Enter press must not start another run.
+                if self.busy.is_some() || !matches!(self.sheet, Some(Sheet::Confirm)) { return Task::none(); }
                 if self.needs_purge_word() && self.purge != "PURGE" { return Task::none(); }
                 self.sheet = None;
                 self.busy = Some(Busy::Cleaning);

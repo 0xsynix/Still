@@ -101,6 +101,8 @@ pub fn log_root() -> PathBuf {
 
 fn norm(p: &Path) -> String {
     let s = p.to_string_lossy();
+    // Windows accepts both separators; compare in one spelling so `D:/x` matches `D:\x`.
+    let s = if cfg!(windows) { s.replace('/', SEP) } else { s.into_owned() };
     let s = s.trim_end_matches(SEP);
     // Windows and default macOS volumes are case-insensitive; Linux is not.
     if cfg!(target_os = "linux") { s.to_string() } else { s.to_lowercase() }
@@ -166,7 +168,8 @@ static EXCLUDE: std::sync::RwLock<Vec<String>> = std::sync::RwLock::new(Vec::new
 /// User scan exclusions: a full path (and everything under it) or a bare folder/file name.
 pub fn set_exclusions(v: Vec<String>) { *EXCLUDE.write().unwrap() = v; }
 fn excluded(path: &Path, rules: &[String]) -> bool {
-    rules.iter().any(|rule| if rule.contains(['\\', '/']) { is_within(path, Path::new(rule)) } else { path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(rule)) })
+    // A path rule covers the path itself (a file or folder) and everything under it.
+    rules.iter().any(|rule| if rule.contains(['\\', '/']) { same_or_within(path, Path::new(rule)) } else { path.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(rule)) })
 }
 
 fn walk_dir<'s>(s: &rayon::Scope<'s>, ctx: &'s Ctx, root: &'s Path, dir: PathBuf, personal: bool, visit: &'s Visit<'s>, exclusions: &'s [String]) {
@@ -299,6 +302,9 @@ fn file_targets(ctx: &Ctx, level: u8) -> Vec<Target> {
         a.add(format!("personal-{p}"), p, home().join(p), "Personal files (permanent)", 3, Risk::High);
     }
     if level >= PRIVACY { a.out.retain(|t| t.group == "Privacy"); } else { a.out.retain(|t| t.level <= level && t.group != "Privacy"); }
+    // One folder listed under two ids would be counted twice in the scan totals.
+    let mut seen = HashSet::new();
+    a.out.retain(|t| seen.insert(norm(Path::new(&t.path))));
     a.out
 }
 
@@ -335,14 +341,18 @@ fn developer_cache_targets(a: &mut Adder<'_>) {
         ("ccache", "C and C++ compiler cache", h.join(".cache/ccache")),
     ]);
     #[cfg(target_os = "linux")]
-    caches.extend([
-        ("npm", "npm package cache", h.join(".npm/_cacache")),
-        ("yarn", "Yarn package cache", h.join(".cache/yarn")),
-        ("pnpm", "pnpm package store", h.join(".local/share/pnpm/store")),
-        ("pip", "Python pip package cache", h.join(".cache/pip")),
-        ("uv", "Python uv package cache", h.join(".cache/uv")),
-        ("ccache", "C and C++ compiler cache", h.join(".cache/ccache")),
-    ]);
+    {
+        // These tools follow XDG_CACHE_HOME when it is set.
+        let cache = env_path("XDG_CACHE_HOME").unwrap_or_else(|| h.join(".cache"));
+        caches.extend([
+            ("npm", "npm package cache", h.join(".npm/_cacache")),
+            ("yarn", "Yarn package cache", cache.join("yarn")),
+            ("pnpm", "pnpm package store", h.join(".local/share/pnpm/store")),
+            ("pip", "Python pip package cache", cache.join("pip")),
+            ("uv", "Python uv package cache", cache.join("uv")),
+            ("ccache", "C and C++ compiler cache", cache.join("ccache")),
+        ]);
+    }
     for (id, name, path) in caches {
         a.add(format!("deep-dev-{id}"), name, path, "Developer caches (review)", 2, Risk::Review);
     }
@@ -490,7 +500,7 @@ fn platform_targets(a: &mut Adder) {
         a.add(format!("ff-{pn}"), &format!("Firefox / {pn}"), dir.join("cache2"), "Browser caches", 1, Risk::Normal);
     }
     for p in ["CrashDumps", "Microsoft\\Windows\\WER\\ReportArchive", "Microsoft\\Windows\\WER\\ReportQueue", "Microsoft\\Windows\\Explorer\\ThumbCacheToDelete",
-              "Microsoft\\Windows\\DeliveryOptimization\\Cache", "npm-cache", "pip\\Cache", "NuGet\\v3-cache", "Unity\\cache", "UnrealEngine\\Common\\DerivedDataCache"] {
+              "Microsoft\\Windows\\DeliveryOptimization\\Cache", "NuGet\\v3-cache", "Unity\\cache", "UnrealEngine\\Common\\DerivedDataCache"] {
         a.add(format!("deep-{p}"), p, local.join(p), "Old assets and diagnostics", 2, Risk::Review);
     }
     for p in ["Unity\\Asset Store-5.x", "Unity\\Asset Store", "npm-cache"] {
@@ -521,12 +531,9 @@ fn platform_targets(a: &mut Adder) {
         a.add(format!("app-{p}"), p, support.join(p), "App caches", 1, Risk::Normal);
     }
     a.add("app-spotify", "Spotify cache", caches.join("com.spotify.client"), "App caches", 1, Risk::Normal);
+    // npm, pip, Yarn and Xcode DerivedData are listed once, in developer_cache_targets.
     for (id, name, path) in [
-        ("xcode-dd", "Xcode DerivedData", h.join("Library/Developer/Xcode/DerivedData")),
         ("sim-caches", "Simulator caches", h.join("Library/Developer/CoreSimulator/Caches")),
-        ("npm", "npm cache", h.join(".npm/_cacache")),
-        ("pip", "pip cache", caches.join("pip")),
-        ("yarn", "Yarn cache", caches.join("Yarn")),
         ("pods", "CocoaPods cache", caches.join("CocoaPods")),
         ("homebrew", "Homebrew downloads", caches.join("Homebrew")),
     ] {
@@ -553,9 +560,7 @@ fn platform_targets(a: &mut Adder) {
         a.add(format!("app-{p}"), p, config.join(p), "App caches", 1, Risk::Normal);
     }
     a.add("app-spotify", "Spotify cache", cache.join("spotify"), "App caches", 1, Risk::Normal);
-    for (id, name, path) in [("npm", "npm cache", h.join(".npm/_cacache")), ("pip", "pip cache", cache.join("pip")), ("yarn", "Yarn cache", cache.join("yarn"))] {
-        a.add(format!("deep-{id}"), name, path, "Developer caches", 2, Risk::Review);
-    }
+    // npm, pip and Yarn are listed once, in developer_cache_targets.
 }
 
 #[cfg(windows)]
@@ -910,6 +915,47 @@ mod tests {
             let items = scan(&Ctx::new(false), level, true);
             let files: u64 = items.iter().map(|i| i.count).sum();
             println!("{name}: {} items, {files} files in {:?}", items.len(), t.elapsed());
+        }
+    }
+
+    #[test]
+    fn exclusions_cover_exact_paths_names_and_either_separator() {
+        let p = |s: &str| PathBuf::from(s.replace('/', SEP));
+        let rules = vec![p("/A/keep.txt").to_string_lossy().into_owned(), p("/A/skip").to_string_lossy().into_owned(), "node_modules".to_string()];
+        assert!(excluded(&p("/A/keep.txt"), &rules), "an exact file rule excludes that file");
+        assert!(excluded(&p("/A/skip"), &rules));
+        assert!(excluded(&p("/A/skip/x.tmp"), &rules));
+        assert!(excluded(&p("/B/node_modules"), &rules));
+        assert!(!excluded(&p("/A/skipped"), &rules));
+        assert!(!excluded(&p("/A/keep.txt.bak"), &rules));
+        if cfg!(windows) {
+            assert!(excluded(Path::new("D:\\Projects\\a.tmp"), &["D:/Projects".to_string()]));
+        }
+    }
+
+    #[test]
+    fn exact_file_exclusion_is_skipped_by_walk() {
+        let d = tmp("excl");
+        fs::write(d.join("keep.tmp"), b"1").unwrap();
+        fs::write(d.join("gone.tmp"), b"1").unwrap();
+        age(&d.join("keep.tmp"));
+        age(&d.join("gone.tmp"));
+        set_exclusions(vec![d.join("keep.tmp").to_string_lossy().into_owned()]);
+        let found = Mutex::new(Vec::<PathBuf>::new());
+        walk(&ctx(), &d, false, &|_, files| found.lock().unwrap().extend(files.into_iter().map(|f| f.0)));
+        set_exclusions(Vec::new());
+        assert_eq!(found.into_inner().unwrap(), [d.join("gone.tmp")]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn no_folder_is_listed_twice() {
+        let c = Ctx::new(false);
+        for level in [1, 2, 3, PRIVACY] {
+            let mut seen = HashSet::new();
+            for t in file_targets(&c, level) {
+                assert!(seen.insert(norm(Path::new(&t.path))), "level {level}: {} listed twice", t.path);
+            }
         }
     }
 

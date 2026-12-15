@@ -64,6 +64,37 @@ fn parse_latest(json: &str, current: &str) -> Result<Option<Release>, String> {
     }))
 }
 
+/// Writes the downloaded program to a temp file that did not exist before. `create_new` fails
+/// rather than open an existing file or follow a link planted at that name, which matters in
+/// the shared `/tmp` on Linux and macOS. The file is created executable by its owner only.
+fn write_new_temp(version: &str, bytes: &[u8]) -> Result<std::path::PathBuf, String> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut last_error = String::new();
+    for attempt in 0..8u32 {
+        let tmp = std::env::temp_dir().join(format!("Still-{version}-{}-{nanos}-{attempt}-{ASSET}", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        match options.open(&tmp) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(&bytes).and_then(|()| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("Couldn't save the download ({e})."));
+                }
+                return Ok(tmp);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_error = e.to_string(),
+            Err(e) => return Err(format!("Couldn't save the download ({e}).")),
+        }
+    }
+    Err(format!("Couldn't save the download ({last_error})."))
+}
+
 /// Downloads the release, replaces the running exe, and starts the new one.
 /// On success the caller should exit immediately.
 pub fn install(r: &Release) -> Result<(), String> {
@@ -75,13 +106,7 @@ pub fn install(r: &Release) -> Result<(), String> {
     if (r.size != 0 && bytes.len() as u64 != r.size) || !looks_native(&bytes) {
         return Err("The download was incomplete or isn't a program for this computer.".into());
     }
-    let tmp = std::env::temp_dir().join(format!("Still-{}-{ASSET}", r.version));
-    std::fs::File::create(&tmp).and_then(|mut f| f.write_all(&bytes)).map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-    }
+    let tmp = write_new_temp(&r.version, &bytes)?;
     let swapped = self_replace::self_replace(&tmp).map_err(|e| format!("Couldn't replace Still.exe ({e})."));
     let _ = std::fs::remove_file(&tmp);
     swapped?;
@@ -109,6 +134,22 @@ mod tests {
     fn same_or_older_is_up_to_date() {
         assert!(parse_latest(&rel(), "1.2.0").unwrap().is_none());
         assert!(parse_latest(&rel(), "2.0.0").unwrap().is_none());
+    }
+
+    #[test]
+    fn temp_download_is_always_a_new_file() {
+        let a = write_new_temp("0.0.0-test", b"one").unwrap();
+        let b = write_new_temp("0.0.0-test", b"two").unwrap();
+        assert_ne!(a, b);
+        assert_eq!(std::fs::read(&a).unwrap(), b"one");
+        assert_eq!(std::fs::read(&b).unwrap(), b"two");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&a).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_file(a);
+        let _ = std::fs::remove_file(b);
     }
 
     #[test]
