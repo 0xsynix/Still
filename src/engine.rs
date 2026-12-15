@@ -467,7 +467,9 @@ fn platform_targets(a: &mut Adder) {
     let roam = env_path("APPDATA").unwrap_or_default();
     let win = env_path("windir").unwrap_or_else(|| PathBuf::from("C:\\Windows"));
     a.add("user-temp", "User temporary files", local.join("Temp"), "Temporary files", 1, Risk::Normal);
-    if a.ctx.admin { a.add("win-temp", "Windows temporary files", win.join("Temp"), "Temporary files", 1, Risk::Normal); }
+    // Scanned with or without admin rights: a standard user can still remove the files it created
+    // there (installer logs, setup leftovers); files owned by the system are skipped and logged.
+    a.add("win-temp", "Windows temporary files", win.join("Temp"), "Temporary files", 1, Risk::Normal);
     a.add("dx", "DirectX shader cache", local.join("D3DSCache"), "Graphics caches", 1, Risk::Normal);
     for p in ["NVIDIA\\DXCache", "NVIDIA\\GLCache", "NVIDIA\\ComputeCache", "AMD\\DxCache", "AMD\\GLCache", "AMD\\DxcCache", "Intel\\ShaderCache"] {
         a.add(format!("gpu-{p}"), p, local.join(p), "Graphics caches", 1, Risk::Normal);
