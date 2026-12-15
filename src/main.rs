@@ -17,7 +17,7 @@ mod uninstall;
 mod update;
 
 use engine::{Item, Report, Risk};
-use iced::widget::{button, center, checkbox, column, container, hover, mouse_area, opaque, progress_bar, row, scrollable, space, stack, svg, text, text_input};
+use iced::widget::{button, center, checkbox, column, container, hover, mouse_area, opaque, progress_bar, radio, row, scrollable, space, stack, svg, text, text_input};
 use iced::{font, window, Alignment, Border, Color, Element, Font, Length, Padding, Shadow, Size, Subscription, Task, Theme, Vector};
 use std::collections::HashSet;
 
@@ -57,11 +57,17 @@ const CUSTOM_WINDOW_CHROME: bool = cfg!(any(windows, target_os = "linux"));
 const NATIVE_WINDOW_CONTROLS: bool = !CUSTOM_WINDOW_CHROME;
 
 fn main() -> iced::Result {
+    // Debug builds only: close a console window Windows opened just for this copy (release
+    // builds are window programs and never get one).
+    #[cfg(all(windows, debug_assertions))]
+    sys::drop_own_console();
     if std::env::args().any(|a| a == "--widget") {
         #[cfg(windows)]
         widget::run();
         return Ok(());
     }
+    // Ask for administrator rights at start, as Revo does; the elevated copy takes over.
+    if sys::elevate_at_start() { return Ok(()); }
     let mut win = window::Settings {
         size: Size::new(1080.0, 720.0),
         min_size: Some(Size::new(860.0, 600.0)),
@@ -116,7 +122,7 @@ impl Mode {
 enum Busy { Scanning, Cleaning, Updating }
 
 #[derive(Debug, Clone)]
-enum Sheet { Confirm, Report(Report), Leftovers, ConfirmUninstall, ConfirmLarge, ConfirmDupes, ConfirmAiModels }
+enum Sheet { Confirm, Report(Report), Uninstall, ConfirmUninstall, ConfirmLarge, ConfirmDupes, ConfirmAiModels }
 
 /// User preferences, saved next to the logs.
 #[derive(Debug, Clone)]
@@ -237,10 +243,20 @@ enum Message {
     UPick(usize),
     URun,
     UConfirmRun,
-    URunDone(Result<(String, Vec<uninstall::Leftover>), String>),
+    /// The uninstaller returned: its result, and whether the app still looks installed.
+    URunDone(Result<(), String>, bool),
     UScan,
+    UScanMode(uninstall::ScanMode),
+    UScanNow,
     ULeft(Vec<uninstall::Leftover>),
     UToggle(usize),
+    USelectAll(bool),
+    /// Indices of the items sent for deletion, and the result.
+    UDeleted(Vec<usize>, Result<uninstall::Deleted, String>),
+    UNext,
+    UFinish,
+    /// Advances the progress animation in the uninstall window.
+    UAnim,
     UDelete,
     UDone(Result<String, String>),
     UBackups(Vec<uninstall::BackupInfo>),
@@ -311,6 +327,35 @@ struct App {
     u_scanned: bool,
     u_backups: Vec<uninstall::BackupInfo>,
     u_msg: String,
+    /// The app being uninstalled or scanned. Kept apart from `u_pick`, whose index changes
+    /// when the app list reloads after the uninstall.
+    u_target: Option<uninstall::AppEntry>,
+    u_mode: uninstall::ScanMode,
+    /// The app still looked installed when the uninstaller returned.
+    u_installed: bool,
+    /// What the uninstaller reported, shown above the scan modes.
+    u_note: String,
+    /// Which step the uninstall window shows.
+    u_stage: UStage,
+    /// The app's own uninstaller ran in this window (not "Scan Leftovers" alone).
+    u_ran: bool,
+    /// The result of the last Delete, shown on the current step.
+    u_page_msg: String,
+    /// Frame counter for the progress animation.
+    u_anim: u32,
+    /// Something was deleted on the current step (so an empty list means "none remain").
+    u_deleted_here: bool,
+}
+
+/// The steps of the uninstall window, as in Revo Uninstaller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UStage { Uninstalling, ChooseMode, Scanning, Registry, Files }
+
+impl UStage {
+    /// Whether a leftover is listed on this step.
+    fn shows(self, l: &uninstall::Leftover) -> bool {
+        match self { UStage::Registry => l.is_registry(), UStage::Files => !l.is_registry(), _ => false }
+    }
 }
 
 /// Runs blocking work on a thread and hands the result back to iced.
@@ -388,13 +433,26 @@ impl App {
             u_scanned: false,
             u_backups: vec![],
             u_msg: String::new(),
+            u_target: None,
+            u_mode: uninstall::ScanMode::default(),
+            u_installed: false,
+            u_note: String::new(),
+            u_stage: UStage::ChooseMode,
+            u_ran: false,
+            u_page_msg: String::new(),
+            u_anim: 0,
+            u_deleted_here: false,
         };
         let task = if auto { Task::perform(blocking(update::check), Message::UpdateChecked) } else { Task::none() };
         (app, Task::batch([task, Task::perform(blocking(ai::ready), Message::AiChecked)]))
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        Subscription::batch([window::close_requests().map(Message::CloseRequested), self.tick_subscription()])
+        // The uninstall window animates its progress bar while the uninstaller, a scan or a delete runs.
+        let progress = if matches!(self.sheet, Some(Sheet::Uninstall)) && self.busy.is_some() {
+            iced::time::every(std::time::Duration::from_millis(30)).map(|_| Message::UAnim)
+        } else { Subscription::none() };
+        Subscription::batch([window::close_requests().map(Message::CloseRequested), self.tick_subscription(), progress])
     }
 
     fn selected(&self) -> impl Iterator<Item = &Item> {
@@ -417,8 +475,10 @@ impl App {
                 ]);
             }
             Message::UApps(apps) => {
-                self.busy = None;
+                // A reload after an uninstall can land while a leftover scan runs: only the
+                // initial load owns the busy flag.
                 if self.u_msg.starts_with("Loading installed apps") {
+                    self.busy = None;
                     self.u_msg = format!("{} apps found. Pick one to uninstall and review its leftovers.", apps.len());
                 }
                 self.u_apps = apps;
@@ -434,43 +494,73 @@ impl App {
                 self.sheet = Some(Sheet::ConfirmUninstall);
             }
             Message::UConfirmRun if self.busy.is_none() && self.u_pick.is_some() => {
-                self.sheet = None;
-                let app = self.u_apps[self.u_pick.unwrap()].clone();
+                let Some(app) = self.u_pick.and_then(|i| self.u_apps.get(i)).cloned() else { return Task::none() };
+                // The uninstall window opens now and shows progress while the app's own uninstaller runs.
+                self.open_uninstall_window(app.clone(), UStage::Uninstalling, true);
                 self.busy = Some(Busy::Cleaning);
-                self.u_msg = format!("Removing {}…", app.name);
-                let admin = self.admin;
+                self.u_msg = format!("Running the uninstaller for {}…", app.name);
                 return Task::perform(blocking(move || {
-                    uninstall::run_uninstaller(&app)?;
-                    let leftovers = uninstall::find_leftovers(&engine::Ctx::new(admin), &app);
-                    Ok((app.name, leftovers))
-                }), Message::URunDone);
+                    let result = uninstall::run_uninstaller(&app);
+                    (result, uninstall::still_installed(&app))
+                }), |(result, installed)| Message::URunDone(result, installed));
             }
-            Message::URunDone(result) => {
+            Message::URunDone(result, installed) => {
+                // Like Revo: offer the scan modes next. Some uninstallers hand off to another process
+                // and return early, so the user presses Scan once the uninstaller has really finished.
                 self.busy = None;
-                match result {
-                    Ok((name, left)) => {
-                        let count = left.len();
-                        self.u_name = name.clone();
-                        self.u_pick = None;
-                        self.u_left = left;
-                        self.u_scanned = true;
-                        self.u_msg = format!("{name} uninstaller completed. {count} leftover item{} found.", if count == 1 { "" } else { "s" });
-                        if count > 0 { self.sheet = Some(Sheet::Leftovers); }
-                        return Task::batch([
-                            Task::perform(blocking(uninstall::list_apps), Message::UApps),
-                            Task::perform(blocking(uninstall::list_backups), Message::UBackups),
-                        ]);
-                    }
-                    Err(e) => self.u_msg = format!("Uninstall didn't complete: {e}"),
-                }
+                self.u_pick = None;
+                self.u_installed = installed;
+                self.u_note = match &result {
+                    Ok(()) => "The uninstaller has finished.".into(),
+                    Err(e) => format!("The uninstaller reported a problem: {e}"),
+                };
+                self.u_stage = UStage::ChooseMode;
+                self.u_msg = format!("{} Choose a scan mode to look for leftovers.", self.u_note);
+                return Task::batch([
+                    Task::perform(blocking(uninstall::list_apps), Message::UApps),
+                    Task::perform(blocking(uninstall::list_backups), Message::UBackups),
+                ]);
             }
             Message::UScan if self.busy.is_none() && self.u_pick.is_some() => {
-                let app = self.u_apps[self.u_pick.unwrap()].clone();
-                self.busy = Some(Busy::Scanning);
-                self.u_msg = format!("Scanning for leftovers of {}…", app.name);
-                let admin = self.admin;
-                return Task::perform(blocking(move || uninstall::find_leftovers(&engine::Ctx::new(admin), &app)), Message::ULeft);
+                // Scan without uninstalling: the app is still installed, so the window warns first.
+                let Some(app) = self.u_pick.and_then(|i| self.u_apps.get(i)).cloned() else { return Task::none() };
+                self.open_uninstall_window(app, UStage::ChooseMode, false);
+                self.u_installed = true;
             }
+            Message::UScanMode(mode) if self.u_stage == UStage::ChooseMode => self.u_mode = mode,
+            Message::UScanNow if self.busy.is_none() && self.u_stage == UStage::ChooseMode && matches!(self.sheet, Some(Sheet::Uninstall)) => {
+                let Some(app) = self.u_target.clone() else { return Task::none() };
+                self.u_stage = UStage::Scanning;
+                self.busy = Some(Busy::Scanning);
+                self.u_msg = format!("Scanning for leftovers of {} ({} mode)…", app.name, self.u_mode.title());
+                let (admin, mode) = (self.admin, self.u_mode);
+                return Task::perform(blocking(move || uninstall::find_leftovers(&engine::Ctx::new(admin), &app, mode)), Message::ULeft);
+            }
+            Message::USelectAll(on) if self.busy.is_none() => {
+                let stage = self.u_stage;
+                for l in self.u_left.iter_mut().filter(|l| stage.shows(l)) { l.selected = on; }
+            }
+            Message::UNext if self.busy.is_none() && self.u_stage == UStage::Registry => {
+                self.u_stage = UStage::Files;
+                self.u_page_msg.clear();
+                self.u_deleted_here = false;
+            }
+            Message::UFinish if self.busy.is_none() => {
+                self.sheet = None;
+                if !self.u_page_msg.is_empty() { self.u_msg = format!("Finished with {}. {}", self.u_name, self.u_page_msg); }
+                else if self.u_scanned { self.u_msg = format!("Finished with {}.", self.u_name); }
+                self.u_left.clear();
+                self.u_scanned = false;
+                self.u_target = None;
+                self.u_page_msg.clear();
+                // The list reloads next, so an old index could point at a different app.
+                self.u_pick = None;
+                return Task::batch([
+                    Task::perform(blocking(uninstall::list_apps), Message::UApps),
+                    Task::perform(blocking(uninstall::list_backups), Message::UBackups),
+                ]);
+            }
+            Message::UAnim => self.u_anim = self.u_anim.wrapping_add(1),
             Message::SetBackup(on) => { self.settings.backup = on; self.settings.save(); }
             Message::SetMacControls(on) => { self.settings.mac_controls = on; self.settings.save(); }
             Message::SetAutoUpdate(on) => {
@@ -482,29 +572,60 @@ impl App {
                 }
             }
             Message::ULeft(left) => {
+                // Registry items first, as in Revo; straight to files and folders if there are none.
                 self.busy = None;
+                self.u_scanned = true;
                 self.u_msg = format!("{} leftover item{} found.", left.len(), if left.len() == 1 { "" } else { "s" });
+                self.u_stage = if left.iter().any(|l| l.is_registry()) { UStage::Registry } else { UStage::Files };
+                self.u_page_msg.clear();
                 self.u_left = left;
-                self.sheet = Some(Sheet::Leftovers);
             }
-            Message::UToggle(i) => {
+            Message::UToggle(i) if self.busy.is_none() => {
                 if let Some(l) = self.u_left.get_mut(i) { l.selected = !l.selected; }
             }
-            Message::UDelete if self.busy.is_none() => {
-                let items: Vec<_> = self.u_left.iter().filter(|l| l.selected).cloned().collect();
-                if items.is_empty() { return Task::none(); }
+            Message::UDelete if self.busy.is_none() && matches!(self.u_stage, UStage::Registry | UStage::Files) => {
+                // Deletes the checked items on this step only; the window stays open with the result.
+                let stage = self.u_stage;
+                let picked: Vec<usize> = self.u_left.iter().enumerate().filter(|(_, l)| l.selected && stage.shows(l)).map(|(i, _)| i).collect();
+                if picked.is_empty() { return Task::none(); }
+                let items: Vec<uninstall::Leftover> = picked.iter().map(|&i| self.u_left[i].clone()).collect();
                 let name = self.u_name.clone();
                 self.busy = Some(Busy::Cleaning);
-                self.sheet = None;
                 let backup = self.settings.backup;
-                self.u_msg = if backup { "Backing up, then removing leftovers…" } else { "Removing leftovers…" }.into();
+                self.u_page_msg = if backup { "Backing up, then deleting…" } else { "Deleting…" }.into();
                 let admin = self.admin;
-                return Task::perform(blocking(move || uninstall::delete_with_backup(&engine::Ctx::new(admin), &name, &items, backup)), Message::UDone);
+                return Task::perform(
+                    blocking(move || (picked, uninstall::delete_with_backup(&engine::Ctx::new(admin), &name, &items, backup))),
+                    |(picked, result)| Message::UDeleted(picked, result),
+                );
+            }
+            Message::UDeleted(picked, result) => {
+                self.busy = None;
+                match result {
+                    Ok(done) => {
+                        // Drop what was removed; anything that failed stays listed and checked.
+                        let gone: HashSet<usize> = picked.iter().zip(&done.removed).filter(|(_, ok)| **ok).map(|(i, _)| *i).collect();
+                        let mut index = 0;
+                        self.u_left.retain(|_| { let keep = !gone.contains(&index); index += 1; keep });
+                        let all_removed = done.removed.iter().all(|ok| *ok);
+                        if self.u_stage == UStage::Registry && all_removed {
+                            // As in Revo: once the registry items are gone, move on to files and folders.
+                            self.u_stage = UStage::Files;
+                            self.u_page_msg = format!("Registry items: {}", done.message);
+                            self.u_deleted_here = false;
+                        } else {
+                            // Stay on this step so failures can be seen and retried.
+                            self.u_page_msg = done.message;
+                            self.u_deleted_here = true;
+                        }
+                    }
+                    Err(e) => self.u_page_msg = e,
+                }
+                return Task::perform(blocking(uninstall::list_backups), Message::UBackups);
             }
             Message::UDone(r) => {
+                // A restore from the Backups list.
                 self.busy = None;
-                self.u_left.clear();
-                self.u_scanned = false;
                 self.u_msg = r.unwrap_or_else(|e| e);
                 return Task::batch([
                     Task::perform(blocking(uninstall::list_apps), Message::UApps),
@@ -638,6 +759,21 @@ impl App {
         Task::none()
     }
 
+    /// Opens the uninstall window for `app` at `stage`, clearing what the last run left.
+    fn open_uninstall_window(&mut self, app: uninstall::AppEntry, stage: UStage, ran: bool) {
+        self.u_name = app.name.clone();
+        self.u_target = Some(app);
+        self.u_left.clear();
+        self.u_scanned = false;
+        self.u_note.clear();
+        self.u_page_msg.clear();
+        self.u_installed = false;
+        self.u_ran = ran;
+        self.u_stage = stage;
+        self.u_deleted_here = false;
+        self.sheet = Some(Sheet::Uninstall);
+    }
+
     fn try_close(&mut self, id: Option<window::Id>) -> Task<Message> {
         if self.busy.is_some() {
             // Closing mid-uninstall or mid-update could leave things half done.
@@ -677,7 +813,7 @@ impl App {
             let card = match sheet {
                 Sheet::Confirm => self.confirm_sheet(),
                 Sheet::Report(r) => report_sheet(r),
-                Sheet::Leftovers => self.leftovers_sheet(),
+                Sheet::Uninstall => self.uninstall_window(),
                 Sheet::ConfirmUninstall => self.confirm_uninstall_sheet(),
                 Sheet::ConfirmLarge => self.confirm_large_sheet(),
                 Sheet::ConfirmDupes => self.confirm_dupes_sheet(),
@@ -712,9 +848,9 @@ impl App {
             space().width(0).into()
         } else {
             row![
-                caption_button("—", Message::Minimize, false),
-                caption_button("□", Message::ToggleMaximize, false),
-                caption_button("×", Message::Close, true),
+                caption_button(icons::CAPTION_MINIMIZE, Message::Minimize, false),
+                caption_button(icons::CAPTION_MAXIMIZE, Message::ToggleMaximize, false),
+                caption_button(icons::CAPTION_CLOSE, Message::Close, true),
             ]
             .spacing(0)
             .into()
@@ -1039,40 +1175,164 @@ impl App {
             .into()
     }
 
-    /// The step after an uninstall: a sheet listing what was left behind. Delete or keep.
-    fn leftovers_sheet(&self) -> Element<'_, Message> {
+    /// The uninstall window, one step at a time as in Revo Uninstaller: the app's own uninstaller,
+    /// then a scanning mode, then leftover registry items, then leftover files and folders.
+    fn uninstall_window(&self) -> Element<'_, Message> {
         let name = if self.u_name.is_empty() { "the app" } else { self.u_name.as_str() };
+        let (window_title, heading) = match self.u_stage {
+            UStage::Uninstalling | UStage::ChooseMode | UStage::Scanning if self.u_ran => (format!("Uninstalling {name}"), "Uninstall and scan".to_string()),
+            UStage::Uninstalling | UStage::ChooseMode | UStage::Scanning => (format!("Scanning {name}"), "Scan for leftovers".to_string()),
+            UStage::Registry => (format!("Uninstalling {name}"), "Found leftover registry items".to_string()),
+            UStage::Files => (format!("Uninstalling {name}"), "Found leftover files and folders".to_string()),
+        };
+        let header = column![
+            text(window_title).size(12).color(secondary()),
+            text(heading).size(22).font(SEMIBOLD).color(ink()),
+        ]
+        .spacing(4);
+        let header = container(header).padding([14, 16]).width(Length::Fill).style(|_| container::Style {
+            background: Some(alpha(ACCENT, if dark() { 0.18 } else { 0.10 }).into()),
+            border: Border { radius: 8.0.into(), ..Default::default() },
+            ..Default::default()
+        });
+
+        let (body, footer): (Element<Message>, Element<Message>) = match self.u_stage {
+            UStage::Uninstalling | UStage::ChooseMode | UStage::Scanning => self.uninstall_steps(name),
+            UStage::Registry | UStage::Files => self.leftover_step(),
+        };
+        let content = column![header, container(body).height(Length::Fill), hrule(), footer].spacing(14);
+        sheet_card_sized(container(content).height(Length::Fixed(540.0)).into(), 760.0)
+    }
+
+    /// Steps before the review: the uninstaller's progress, the scanning modes and the Scan button.
+    fn uninstall_steps(&self, name: &str) -> (Element<'_, Message>, Element<'_, Message>) {
+        let stage = self.u_stage;
+        let step = |done: bool, running: bool, label: String| -> Element<'_, Message> {
+            let mark: Element<Message> = if done { icon(icons::CHECK, 16.0, rgb(0x34C759)) } else if running { icon(icons::CLOCK, 16.0, ACCENT) } else { icon(icons::CLOCK, 16.0, tertiary()) };
+            let mut col = column![text(label).size(13).color(if done || running { ink() } else { secondary() })].spacing(6).width(Length::Fill);
+            if running { col = col.push(marquee(self.u_anim)); }
+            row![mark, col].spacing(10).align_y(Alignment::Start).into()
+        };
+        let mut steps = column![].spacing(14);
+        if self.u_ran {
+            let label = if stage == UStage::Uninstalling { format!("Running {name}'s own uninstaller. Follow its window until it finishes.") } else { self.u_note.clone() };
+            steps = steps.push(step(stage != UStage::Uninstalling, stage == UStage::Uninstalling, label));
+        }
+        let scan_label = match stage {
+            UStage::Scanning => format!("Scanning for leftover files, folders and registry items ({} mode)…", self.u_mode.title()),
+            _ if self.u_ran => "When the uninstaller has finished, choose a scanning mode and press Scan.".to_string(),
+            _ => "Choose a scanning mode and press Scan.".to_string(),
+        };
+        steps = steps.push(step(false, stage == UStage::Scanning, scan_label));
+
+        let mut body = column![steps].spacing(14);
+        if self.u_installed && stage == UStage::ChooseMode {
+            body = body.push(
+                container(text(format!("{name} still appears to be installed. If its uninstaller window is still open, finish it first, then press Scan. Deleting the files of an app that is still installed can break it.")).size(12).color(pick(0x8A5A00, 0xFFD27F)))
+                    .padding([8, 10])
+                    .width(Length::Fill)
+                    .style(|_| container::Style { background: Some(pick(0xFFF6E0, 0x3A3020).into()), border: Border { radius: 8.0.into(), ..Default::default() }, ..Default::default() }),
+            );
+        }
+        // The modes stay visible throughout, but only take a choice once the uninstaller is done.
+        let choosing = stage == UStage::ChooseMode;
+        let mut modes = row![].spacing(18);
+        for mode in uninstall::ScanMode::ALL {
+            let title_color = if choosing { ink() } else { tertiary() };
+            let choice = row![
+                radio("", mode, Some(self.u_mode), Message::UScanMode).size(16).spacing(0),
+                column![text(mode.title()).size(13).font(SEMIBOLD).color(title_color), text(mode.blurb()).size(11).color(secondary())].spacing(2).width(Length::Fill),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Start)
+            .width(Length::FillPortion(1));
+            modes = modes.push(mouse_area(choice).on_press(Message::UScanMode(mode)));
+        }
+        body = body.push(text("Scanning modes").size(12).font(SEMIBOLD).color(secondary()));
+        body = body.push(card(container(modes).padding([12, 14]).into()));
+        body = body.push(text("Scanning changes nothing. You review everything it finds, registry items first, then files and folders.").size(12).color(secondary()));
+
+        let footer = container(row![
+            push_button("Cancel", None, (self.busy.is_none()).then_some(Message::UFinish)),
+            push_button("Scan", Some(ACCENT), (choosing && self.busy.is_none()).then_some(Message::UScanNow)),
+        ].spacing(10)).align_right(Length::Fill).into();
+        (body.into(), footer)
+    }
+
+    /// One review step: the registry items, or the files and folders. Delete removes the checked
+    /// items on this step and keeps the window open; Next or Finish moves on.
+    fn leftover_step(&self) -> (Element<'_, Message>, Element<'_, Message>) {
+        let stage = self.u_stage;
+        let idle = self.busy.is_none();
+        let shown: Vec<(usize, &uninstall::Leftover)> = self.u_left.iter().enumerate().filter(|(_, l)| stage.shows(l)).collect();
+        let n = shown.len();
+        let picked = shown.iter().filter(|(_, l)| l.selected).count();
+
         let mut list = column![].spacing(2);
-        for (i, l) in self.u_left.iter().enumerate() {
-            let size = if l.kind == uninstall::Kind::Dir { size_text(l.bytes) } else { "Registry".into() };
+        for (i, l) in &shown {
+            let i = *i;
+            let tag = match l.kind {
+                uninstall::Kind::Dir | uninstall::Kind::File => size_text(l.bytes),
+                uninstall::Kind::Reg => "Key".into(),
+                uninstall::Kind::RegValue => "Value".into(),
+            };
             list = list.push(
                 row![
-                    checkbox(l.selected).size(16).on_toggle(move |_| Message::UToggle(i)),
-                    text(&l.path).size(12).color(ink()).width(Length::Fill),
-                    text(size).size(11).color(secondary()),
+                    checkbox(l.selected).size(16).on_toggle_maybe(idle.then_some(move |_| Message::UToggle(i))),
+                    text(l.label()).size(12).color(ink()).width(Length::Fill),
+                    text(tag).size(11).color(secondary()),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
-                .padding([4, 0]),
+                .padding([3, 0]),
             );
         }
-        let n = self.u_left.len();
-        let picked = self.u_left.iter().filter(|l| l.selected).count();
-        let mut body = column![
-            text(if n == 0 { "No Leftovers Found".to_string() } else { format!("{n} Leftover Item{} from {name}", if n == 1 { "" } else { "s" }) }).size(15).font(SEMIBOLD).color(ink()),
-            text(if n == 0 { "Nothing was left behind.".to_string() } else if self.settings.backup { "Delete these, or keep them. A backup is saved first, so you can restore later.".to_string() } else { "Delete these, or keep them. Backups are off, so deleted items can't be restored.".to_string() }).size(13).color(secondary()),
-        ]
-        .spacing(8);
-        if n > 0 {
-            body = body.push(container(scrollable(container(list).padding(Padding::new(0.0).right(10)))).height(Length::Fixed(220.0)));
-            body = body.push(container(row![
-                push_button("Keep", None, Some(Message::CloseSheet)),
-                push_button("Delete Selected", Some(RED), (picked > 0).then_some(Message::UDelete)),
-            ].spacing(10)).align_right(Length::Fill));
+        let what = if stage == UStage::Registry { "registry items" } else { "files or folders" };
+        let list: Element<Message> = if n == 0 {
+            center(text(if self.u_deleted_here { format!("No leftover {what} remain.") } else { format!("No leftover {what} were found.") }).size(13).color(secondary())).into()
         } else {
-            body = body.push(container(push_button("Done", Some(ACCENT), Some(Message::CloseSheet))).align_right(Length::Fill));
-        }
-        sheet_card(body.into())
+            scrollable(container(list).padding(Padding::new(0.0).right(10))).height(Length::Fill).into()
+        };
+
+        let counts = if stage == UStage::Registry {
+            let keys = shown.iter().filter(|(_, l)| l.kind == uninstall::Kind::Reg).count();
+            format!("Keys: {keys}   Values: {}", n - keys)
+        } else {
+            let folders = shown.iter().filter(|(_, l)| l.kind == uninstall::Kind::Dir).count();
+            let bytes: u64 = shown.iter().map(|(_, l)| l.bytes).sum();
+            format!("Folders: {folders}   Files: {}   Total size: {}", n - folders, size_text(bytes))
+        };
+        let hint = if self.settings.backup { "Checked items are backed up first; restore them from Backups." } else { "Backups are off in Settings: deleted items can't be restored." };
+        let status: Element<Message> = if !idle {
+            column![text(&self.u_page_msg).size(12).color(secondary()), marquee(self.u_anim)].spacing(6).width(Length::Fill).into()
+        } else if !self.u_page_msg.is_empty() {
+            row![icon(icons::CHECK, 14.0, rgb(0x34C759)), text(&self.u_page_msg).size(12).color(ink())].spacing(6).align_y(Alignment::Center).width(Length::Fill).into()
+        } else {
+            text(hint).size(12).color(secondary()).width(Length::Fill).into()
+        };
+
+        let body = column![
+            row![
+                link("Select All", (idle && picked < n).then_some(Message::USelectAll(true))),
+                link("Select None", (idle && picked > 0).then_some(Message::USelectAll(false))),
+                text(if n > 0 { format!("{picked} of {n} selected") } else { String::new() }).size(12).color(secondary()).width(Length::Fill).align_x(iced::alignment::Horizontal::Right),
+            ].spacing(14).align_y(Alignment::Center),
+            card(container(list).padding([8, 12]).height(Length::Fill).into()).height(Length::Fill),
+            row![status, text(counts).size(12).color(secondary())].spacing(12).align_y(Alignment::Center),
+        ]
+        .spacing(10);
+        // Revo runs as administrator; without it, protected folders such as Windows Prefetch can't be read.
+        let body = if cfg!(windows) && !self.admin && stage == UStage::Files {
+            body.push(text("Still isn't running as administrator, so protected folders such as Windows Prefetch weren't checked. Use Open as Administrator in Settings before uninstalling to include them.").size(11).color(tertiary()))
+        } else { body };
+
+        let delete = push_button("Delete", Some(RED), (idle && picked > 0).then_some(Message::UDelete));
+        let footer = if stage == UStage::Registry {
+            row![delete, space().width(Length::Fill), push_button("Cancel", None, idle.then_some(Message::UFinish)), push_button("Next", Some(ACCENT), idle.then_some(Message::UNext))]
+        } else {
+            row![delete, space().width(Length::Fill), push_button("Finish", Some(ACCENT), idle.then_some(Message::UFinish))]
+        };
+        (body.into(), footer.spacing(10).align_y(Alignment::Center).into())
     }
 
     fn confirm_uninstall_sheet(&self) -> Element<'_, Message> {
@@ -1095,7 +1355,7 @@ impl App {
         sheet_card(column![
             text(format!("Uninstall {}?", app.name)).size(15).font(SEMIBOLD).color(ink()),
             text(format!("Still will use the {source}. Package removal may ask for administrator access. Review any package-manager prompt before accepting.")).size(13).color(secondary()),
-            text("After the app is removed, Still scans its likely leftover folders. You choose what to keep or delete in a separate review step.").size(13).color(secondary()),
+            text("When the uninstaller finishes, choose a scan mode (Safe, Moderate or Advanced) to find leftover files, folders and registry items. You choose what to delete in a separate review step.").size(13).color(secondary()),
             container(row![
                 push_button("Cancel", None, Some(Message::CloseSheet)),
                 push_button("Uninstall", Some(RED), Some(Message::UConfirmRun)),
@@ -1231,8 +1491,29 @@ fn card(content: Element<'_, Message>) -> container::Container<'_, Message> {
     })
 }
 
+/// An indeterminate progress bar: a segment that slides back and forth while work runs.
+fn marquee<'a>(phase: u32) -> Element<'a, Message> {
+    let t = (phase % 120) as u16;
+    let pos = if t < 60 { t } else { 120 - t }; // 0..=60
+    let segment = container(space()).width(Length::FillPortion(30)).height(Length::Fill).style(|_| container::Style {
+        background: Some(ACCENT.into()),
+        border: Border { radius: 3.0.into(), ..Default::default() },
+        ..Default::default()
+    });
+    container(row![space().width(Length::FillPortion(pos + 1)), segment, space().width(Length::FillPortion(61 - pos))])
+        .width(Length::Fill)
+        .height(6)
+        .style(|_| container::Style { background: Some(pick(0xE5E5EA, 0x3A3A3F).into()), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() })
+        .into()
+}
+
 fn sheet_card(content: Element<'_, Message>) -> Element<'_, Message> {
-    container(content).width(420).padding(22).style(|_| container::Style {
+    sheet_card_sized(content, 420.0)
+}
+
+/// A wider sheet, for lists of long paths and registry keys.
+fn sheet_card_sized(content: Element<'_, Message>, width: f32) -> Element<'_, Message> {
+    container(content).width(width).max_width(width).padding(22).style(|_| container::Style {
         background: Some(surface().into()),
         border: Border { color: overlay(0.08), width: 1.0, radius: 12.0.into() },
         shadow: Shadow { color: alpha(Color::BLACK, 0.25), offset: Vector::new(0.0, 12.0), blur_radius: 40.0 },
@@ -1321,14 +1602,18 @@ fn resize_handles<'a>() -> Element<'a, Message> {
     .into()
 }
 
-fn caption_button<'a>(label: &'static str, message: Message, is_close: bool) -> Element<'a, Message> {
-    button(text(label).font(BASE_FONT).size(if is_close { 15 } else { 12 }).color(ink()))
+fn caption_button<'a>(glyph: &'static [u8], message: Message, is_close: bool) -> Element<'a, Message> {
+    // The glyph fills the whole button, so it is centred in the hover box and its own hover
+    // state matches the button's (white on the red close background).
+    let glyph = svg(svg::Handle::from_memory(glyph)).width(46).height(40).style(move |_, status| svg::Style {
+        color: Some(if is_close && status == svg::Status::Hovered { Color::WHITE } else { ink() }),
+    });
+    button(glyph)
         .width(46).height(40).padding(0).on_press(message)
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             button::Style {
                 background: Some(if is_close && hovered { rgb(0xC42B1C) } else if hovered { overlay(0.10) } else { Color::TRANSPARENT }.into()),
-                text_color: if is_close && hovered { Color::WHITE } else { ink() },
                 border: Border { radius: 0.0.into(), ..Default::default() },
                 ..Default::default()
             }

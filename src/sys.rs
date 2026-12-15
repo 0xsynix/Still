@@ -3,6 +3,20 @@
 /// Whether this platform can relaunch the app elevated from the UI.
 pub const CAN_ELEVATE: bool = cfg!(windows);
 
+/// Command-line flag: don't ask for administrator rights at start (set on the elevated copy itself).
+pub const NO_ELEVATE: &str = "--no-elevate";
+
+/// Windows: like Revo Uninstaller, Still asks for administrator rights when it opens, because
+/// app uninstallers, Program Files, HKLM and Windows Prefetch need them. Returns true when an
+/// elevated copy has started and this one should exit. If the prompt is declined, or the copy is
+/// the taskbar widget, already elevated, or opted out (`--no-elevate`, or STILL_NO_ELEVATE set
+/// in the environment), Still carries on without administrator rights.
+pub fn elevate_at_start() -> bool {
+    if !cfg!(windows) || is_admin() || std::env::var_os("STILL_NO_ELEVATE").is_some() { return false; }
+    if std::env::args().skip(1).any(|a| a == NO_ELEVATE || a == "--widget") { return false; }
+    relaunch_elevated()
+}
+
 #[cfg(windows)]
 mod imp {
     use std::ffi::OsStr;
@@ -44,19 +58,38 @@ mod imp {
         (t.wYear.into(), t.wMonth.into(), t.wDay.into(), t.wHour.into(), t.wMinute.into(), t.wSecond.into())
     }
 
-    fn shell_execute(verb: &str, file: &OsStr) -> bool {
+    fn shell_execute(verb: &str, file: &OsStr, params: Option<&str>) -> bool {
         use windows_sys::Win32::UI::Shell::ShellExecuteW;
         use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        let r = unsafe { ShellExecuteW(null_mut(), wide(verb).as_ptr(), wide(file).as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+        let params = params.map(wide);
+        let params_ptr = params.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
+        let r = unsafe { ShellExecuteW(null_mut(), wide(verb).as_ptr(), wide(file).as_ptr(), params_ptr, std::ptr::null(), SW_SHOWNORMAL) };
         r as isize > 32
     }
 
     pub fn open(target: &OsStr) -> bool {
-        shell_execute("open", target)
+        shell_execute("open", target, None)
     }
 
+    /// Debug builds are console programs (release builds aren't). Started without a terminal, as
+    /// the elevated copy from the UAC prompt or the widget from the Run key, Windows opens a
+    /// console window just for them: detach from it, which closes it. Started from a terminal,
+    /// the console is shared with it and stays, so logs still show there.
+    #[cfg(debug_assertions)]
+    pub fn drop_own_console() {
+        use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+        let mut ids = [0u32; 2];
+        // 1 means this process is the only one attached, so the console was made for it.
+        if unsafe { GetConsoleProcessList(ids.as_mut_ptr(), ids.len() as u32) } == 1 {
+            unsafe { FreeConsole() };
+        }
+    }
+
+    /// Starts this program again through the UAC prompt. The new copy gets `--no-elevate`, so even
+    /// if it somehow isn't elevated it never asks again (no relaunch loop). False when the prompt
+    /// was declined or couldn't be shown.
     pub fn relaunch_elevated() -> bool {
-        std::env::current_exe().map(|exe| shell_execute("runas", exe.as_os_str())).unwrap_or(false)
+        std::env::current_exe().map(|exe| shell_execute("runas", exe.as_os_str(), Some(super::NO_ELEVATE))).unwrap_or(false)
     }
 }
 
@@ -96,6 +129,8 @@ mod imp {
 }
 
 pub use imp::{disk_space, is_admin, relaunch_elevated};
+#[cfg(all(windows, debug_assertions))]
+pub use imp::drop_own_console;
 
 /// Opens a folder, file or URI with its default handler.
 pub fn open(target: impl AsRef<std::ffi::OsStr>) -> bool {

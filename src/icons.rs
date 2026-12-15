@@ -26,3 +26,20 @@ glyph!(CHECK, r#"<circle cx="12" cy="12" r="10" fill="black" stroke="none"/><pat
 glyph!(X, r#"<path d="M6 6 18 18M18 6 6 18" stroke-width="3.2"/>"#);
 glyph!(MINUS, r#"<path d="M5 12h14" stroke-width="3.2"/>"#);
 glyph!(PLUS, r#"<path d="M12 5v14M5 12h14" stroke-width="3.2"/>"#);
+
+/// Window caption glyphs, each drawn centred on a 46×40 canvas the size of its button, at
+/// the 10 px / 1 px weight Windows 11 uses, so they stay crisp and line up with the hover box.
+macro_rules! caption {
+    ($name:ident, $body:literal) => {
+        pub const $name: &[u8] = concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="46" height="40" viewBox="0 0 46 40" fill="none" stroke="black" stroke-width="1" shape-rendering="crispEdges">"#,
+            $body,
+            "</svg>"
+        )
+        .as_bytes();
+    };
+}
+
+caption!(CAPTION_MINIMIZE, r#"<path d="M18 20.5h10"/>"#);
+caption!(CAPTION_MAXIMIZE, r#"<rect x="18.5" y="15.5" width="9" height="9"/>"#);
+caption!(CAPTION_CLOSE, r#"<path d="M18 15 28 25M28 15 18 25" shape-rendering="geometricPrecision"/>"#);

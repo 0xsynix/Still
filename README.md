@@ -73,6 +73,11 @@ cargo test --release
 cargo test --release -- --ignored --nocapture   # scan/delete timing benchmarks
 ```
 
+On Windows, Still asks for administrator rights when it opens (UAC prompt), as Revo Uninstaller
+does: removing apps and their leftovers in Program Files, `HKLM` and Windows Prefetch needs them.
+If the prompt is declined, Still keeps running without those features. The taskbar widget never
+asks. To skip the prompt while developing, set `STILL_NO_ELEVATE=1` or pass `--no-elevate`.
+
 `assets/render-icon.ps1` regenerates `Still.png` / `Still.ico` from the vector icon (Windows).
 
 ---
